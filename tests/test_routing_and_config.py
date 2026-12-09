@@ -18,14 +18,23 @@ from cli.config import (  # noqa: E402
     DEFAULT_SIDECAR_TIMEOUT,
     DEFAULT_TYPESAFE_API_BASE,
     DEFAULT_TYPESAFE_MODEL,
+    clear_channel_preferences,
     clear_sidecar_config,
     get_sidecar_status,
     is_loopback_host,
+    load_channel_preferences,
     load_sidecar_config,
+    save_channel_preferences,
     save_sidecar_config,
     validate_api_base,
 )
-from cli.routing import list_catalog_summary, resolve_channels  # noqa: E402
+from cli.routing import (  # noqa: E402
+    CHANNEL_CATALOG,
+    build_preflight_report,
+    list_catalog_summary,
+    plan_channels,
+    resolve_channels,
+)
 from cli.scout import _normalize_eol_product, _normalize_lobsters_tag  # noqa: E402
 from cli.storage.cache import get_cache_dir, load_cached_json, save_cached_json  # noqa: E402
 from cli.storage.raw_archive import archive_json, get_raw_base_dir  # noqa: E402
@@ -39,6 +48,7 @@ class RoutingAndConfigTests(unittest.TestCase):
         self.addCleanup(self._restore_env)
         for key in (
             "SCOUT_SIDECAR_CONFIG",
+            "SCOUT_PREFS_CONFIG",
             "SCOUT_DECISION_PROTOCOL",
             "SCOUT_DECISION_API_BASE",
             "SCOUT_DECISION_API_URL",
@@ -236,6 +246,93 @@ class RoutingAndConfigTests(unittest.TestCase):
         self.assertEqual(_normalize_eol_product("", ["golang"]), "go")
         self.assertEqual(_normalize_eol_product("Cargo", ["rust"]), "rust")
         self.assertEqual(_normalize_eol_product("", ["pg"]), "postgresql")
+
+    def test_yaml_catalog_sync_phase_split_prefs_and_preflight(self):
+        import re
+
+        yaml_text = (CLI_ROOT / "references/channel-routing.yaml").read_text(encoding="utf-8")
+        yaml_ids = re.findall(r'-\s*\{\s*id:\s*"([^"]+)"', yaml_text)
+        code_ids = [c.id for c in CHANNEL_CATALOG]
+        self.assertEqual(yaml_ids, code_ids, "channel-routing.yaml drifted from cli/routing.py CHANNEL_CATALOG")
+
+        # Remote typesafe without api_key must NOT report configured=True; loopback may
+        os.environ["SCOUT_SIDECAR_CONFIG"] = str(Path(self.tmp.name) / "empty_sidecar.json")
+        os.environ["SCOUT_DECISION_PROTOCOL"] = "typesafe"
+        self.assertFalse(get_sidecar_status()["configured"])
+        os.environ["SCOUT_DECISION_API_BASE"] = "http://127.0.0.1:8088/v1"
+        self.assertTrue(get_sidecar_status()["configured"])
+        os.environ.pop("SCOUT_DECISION_PROTOCOL")
+        os.environ.pop("SCOUT_DECISION_API_BASE")
+
+        # Preferences save/load/clear
+        prefs_file = Path(self.tmp.name) / "prefs.json"
+        os.environ["SCOUT_PREFS_CONFIG"] = str(prefs_file)
+        save_channel_preferences(disabled_channels=["tavily", "product-hunt"], skip_sidecar_prompt=True)
+        loaded_prefs = load_channel_preferences()
+        self.assertEqual(loaded_prefs["disabled_channels"], ["product-hunt", "tavily"])
+        self.assertTrue(loaded_prefs["skip_sidecar_prompt"])
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(prefs_file.stat().st_mode), 0o600)
+
+        # Phase discover defers verify channels, strict_stack avoids blind npm+crates, legacy alias resolves
+        active_d, skipped_d = resolve_channels(
+            intent="code_lib",
+            tech_stack=[],
+            depth="D2",
+            include_channels=["hf", "github-topics"],
+            phase="discover",
+            strict_stack=True,
+        )
+        act_ids = {c.id for c in active_d}
+        skip_map = {m.channel: m.note for m in skipped_d}
+        self.assertIn("hf-models", act_ids)
+        self.assertIn("gh-topics", act_ids)
+        self.assertEqual(skip_map["hn-pitfalls"], "deferred_to_verify_phase")
+        self.assertEqual(skip_map["gh-inspect"], "deferred_to_verify_phase")
+        self.assertEqual(skip_map["context7"], "deferred_to_verify_phase")
+        self.assertEqual(skip_map["npm"], "no_matching_tech_stack")
+        self.assertEqual(skip_map["crates"], "no_matching_tech_stack")
+
+        # Plan surfaces borderline hesitation zone for ai_agent; D1 skips sidecar blocker
+        plan = plan_channels(
+            intent="ai_agent",
+            tech_stack=["python"],
+            depth="D1",
+            query="mcp server search",
+            goal="中文 MCP 检索服务",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": False},
+            sidecar_status={"configured": False},
+        )
+        self.assertIn("mcp-registry", plan["core_channels"])
+        self.assertIn("modelscope-mcp", plan["core_channels"])
+        self.assertTrue(plan["borderline_channels"])
+        self.assertFalse(plan["preflight"]["tier_a_required"])
+
+        # Preflight reports required recipe keys, respects permanent opt-out & mutex web_search peer
+        for k in ("EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "PRODUCTHUNT_TOKEN"):
+            os.environ.pop(k, None)
+        pf_req = build_preflight_report(
+            target_cli_channels=["gh-evergreen"],
+            target_recipe_channels=["tavily", "brave", "product-hunt"],
+            depth="D2",
+            sidecar_status={"configured": True, "protocol": "typesafe", "model": "jev-latest"},
+            prefs=loaded_prefs,
+            host_has_search=False,
+        )
+        self.assertEqual([x["id"] for x in pf_req["tier_a_required"]], ["brave"])
+        self.assertEqual(sorted(pf_req["permanently_disabled"]), ["product-hunt", "tavily"])
+
+        pf_mutex = build_preflight_report(
+            target_cli_channels=[],
+            target_recipe_channels=["tavily", "brave"],
+            depth="D2",
+            sidecar_status={"configured": True, "protocol": "typesafe", "model": "jev-latest"},
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": False},
+            host_has_search=True,
+        )
+        self.assertFalse(pf_mutex["tier_a_required"])
+        self.assertEqual(len(pf_mutex["satisfied_by_peer"]), 2)
+        self.assertTrue(clear_channel_preferences())
 
 
 if __name__ == "__main__":

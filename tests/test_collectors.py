@@ -22,8 +22,10 @@ if str(CLI_ROOT) not in sys.path:
 from cli.collectors.academic_docs import collect_arxiv, collect_context7  # noqa: E402
 from cli.collectors.base import http_get_json, scoped_headers  # noqa: E402
 from cli.collectors.ecosystem_ai import (  # noqa: E402
+    collect_clawhub,
     collect_hf,
     collect_hn,
+    collect_lobsters,
     collect_mcp_registry,
     collect_modelscope,
     collect_selfhst,
@@ -31,6 +33,7 @@ from cli.collectors.ecosystem_ai import (  # noqa: E402
 from cli.collectors.github import (  # noqa: E402
     _reset_gh_token_cache,
     check_rate_limit,
+    collect_awesome_diff,
     collect_awesome_list,
     collect_github_inspect,
     collect_github_pitfalls,
@@ -44,6 +47,7 @@ from cli.collectors.registries import (  # noqa: E402
     collect_eol,
     collect_npm,
     collect_scorecard,
+    parse_package_spec,
 )
 from cli.schemas import ChannelStatus  # noqa: E402
 
@@ -411,6 +415,103 @@ class CollectorTests(unittest.TestCase):
             m_sh, i_sh = collect_selfhst("r_sh", "rust embedded full text search")
             self.assertEqual(m_sh.status, ChannelStatus.FOUND.value)
             self.assertEqual([it.title for it in i_sh], ["Meili"])
+
+    def test_clawhub_awesome_diff_hf_papers_search_lobsters_and_multi_private_kb(self):
+        # 1. ClawHub collector
+        claw_payload = {
+            "results": [
+                {
+                    "displayName": "Tinyfish",
+                    "slug": "tinyfish",
+                    "canonicalUrl": "/tinyfish/skills/tinyfish",
+                    "install": {"reference": "tinyfish/tinyfish"},
+                    "downloads": 6327,
+                    "score": 3060,
+                    "updatedAt": 1764547200000,
+                    "summary": "Web search skill",
+                }
+            ]
+        }
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=(claw_payload, ChannelStatus.FOUND, 200, "")) as m_claw:
+            mc, ic = collect_clawhub("r_ch", "web search")
+            self.assertIn("nonSuspiciousOnly=true", m_claw.call_args[0][0])
+            self.assertEqual(mc.channel, "clawhub")
+            self.assertEqual(mc.status, ChannelStatus.FOUND.value)
+            self.assertEqual(ic[0].evidence_id, "ev_clawhub_1")
+            self.assertEqual(ic[0].metrics["install_ref"], "tinyfish/tinyfish")
+
+        # 2. awesome-diff prefers add* commits, merges duplicate subjects & computes compare URL
+        commits = [
+            {"sha": "aaaa11112222", "html_url": "https://github.com/o/a/commit/aaaa", "commit": {"message": "Add FastTool deadbeef", "author": {"date": "2026-12-05T00:00:00Z"}}, "parents": [{"sha": "bbbb11112222"}]},
+            {"sha": "bbbb11112222", "html_url": "https://github.com/o/a/commit/bbbb", "commit": {"message": "Add FastTool cafebabe", "author": {"date": "2026-12-01T00:00:00Z"}}, "parents": [{"sha": "cccc11112222"}]},
+            {"sha": "cccc11112222", "html_url": "https://github.com/o/a/commit/cccc", "commit": {"message": "chore: build markdown from data", "author": {"date": "2026-11-20T00:00:00Z"}}, "parents": [{"sha": "dddd11112222"}]},
+        ]
+        with patch("cli.collectors.github.http_get_json", return_value=(commits, ChannelStatus.FOUND, 200, "")):
+            md, idiff = collect_awesome_diff("r_ad", "o/a", months=6)
+            self.assertEqual(md.status, ChannelStatus.FOUND.value)
+            self.assertEqual(len(idiff), 1)
+            self.assertEqual(idiff[0].metrics["duplicates"], 2)
+            self.assertTrue(idiff[0].metrics["generated_readme"])
+            self.assertIn("compare/dddd11112222...aaaa11112222", md.note)
+
+        # 3. hf-papers uses /api/papers/search for keywords, daily_papers for YYYY-MM-DD, and distinct IDs per kind
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=([{"paper": {"id": "2601.12345", "title": "RAG Pruning", "summary": "Fast pruner."}}], ChannelStatus.FOUND, 200, "")) as m_hfp:
+            mp, ip = collect_hf("r_hf", "rag context pruning", kind="papers")
+            self.assertIn("huggingface.co/api/papers/search?q=", m_hfp.call_args[0][0])
+            self.assertEqual(mp.channel, "hf-papers")
+            self.assertEqual(ip[0].evidence_id, "ev_hf_papers_1")
+            self.assertEqual(ip[0].evidence_tier, "community_report")
+
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=([{"paper": {"id": "2601.12345", "title": "Daily"}}], ChannelStatus.FOUND, 200, "")) as m_hfd:
+            collect_hf("r_hf", "2026-12-01", kind="papers")
+            self.assertIn("daily_papers?date=2026-12-01", m_hfd.call_args[0][0])
+
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=({"success": True, "data": {"datasets": [{"id": "org/ds1", "display_name": "DS1"}]}}, ChannelStatus.FOUND, 200, "")):
+            mms, ims = collect_modelscope("r_ms", "rag", kind="datasets")
+            self.assertEqual(mms.channel, "modelscope-datasets")
+            self.assertEqual(ims[0].evidence_id, "ev_ms_datasets_1")
+
+        # 4. hn-pitfalls appends pitfall terms and strips quoted parent text
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=({"hits": [{"objectID": "9", "story_title": "Tantivy", "comment_text": "<blockquote>old parent</blockquote><p>Real lock issue here.</p>"}], "nbHits": 1}, ChannelStatus.FOUND, 200, "")) as m_hnp:
+            _, ihn = collect_hn("r_hn", "tantivy", mode="pitfalls", target_label="tantivy")
+            self.assertIn("alternative", m_hnp.call_args[0][0])
+            self.assertNotIn("old parent", ihn[0].content_excerpt)
+            self.assertIn("Real lock issue here.", ihn[0].content_excerpt)
+            self.assertEqual(ihn[0].evidence_id, "ev_hn_pitfalls_tantivy_1")
+
+        # 5. lobsters moves to G2 and filters by query
+        lob_data = [{"title": "Unrelated kernel note", "description_plain": "linux", "tags": ["c"], "score": 50, "comments_url": "https://lobste.rs/s/1"}]
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=(lob_data, ChannelStatus.FOUND, 200, "")):
+            ml, il = collect_lobsters("r_lb", "rust", query="tantivy")
+            self.assertEqual(ml.group, "G2")
+            self.assertEqual(ml.status, ChannelStatus.NONE_FOUND.value)
+            self.assertEqual(il, [])
+
+        # 6. gh-topics survives failure on first seed repo if second succeeds
+        def fake_seed(url, *_a, **_kw):
+            if url.endswith("/repos/bad/seed"):
+                return (None, ChannelStatus.UNAVAILABLE, 404, "HTTP 404")
+            if url.endswith("/repos/good/seed"):
+                return ({"topics": ["vector-db"]}, ChannelStatus.FOUND, 200, "")
+            return ({"total_count": 1, "items": [{"id": 7, "full_name": "ok/vdb", "stargazers_count": 400, "html_url": "https://github.com/ok/vdb"}]}, ChannelStatus.FOUND, 200, "")
+
+        with patch("cli.collectors.github.http_get_json", side_effect=fake_seed):
+            mt, it = collect_github_topics("r_seed", "vector", seed_repos=["bad/seed", "good/seed"])
+            self.assertEqual(mt.status, ChannelStatus.FOUND.value)
+            self.assertEqual(it[0].title, "ok/vdb")
+
+        # 7. parse_package_spec & multi-dir SCOUT_PRIVATE_KB_DIRS
+        self.assertEqual(parse_package_spec("pypi:requests@2.31.0"), ("pypi", "requests", "2.31.0"))
+        self.assertEqual(parse_package_spec("@scope/pkg@1.2.3", default_eco="npm"), ("npm", "@scope/pkg", "1.2.3"))
+        d1 = Path(self.tmp.name) / "kb1"
+        d2 = Path(self.tmp.name) / "kb2"
+        d1.mkdir(); d2.mkdir()
+        (d1 / "a.md").write_text("incident postmortem tantivy\n", encoding="utf-8")
+        (d2 / "b.md").write_text("architecture decision tantivy\n", encoding="utf-8")
+        os.environ["SCOUT_PRIVATE_KB_DIRS"] = os.pathsep.join([str(d1), str(d2)])
+        mpkb, ipkb = collect_private_kb("tantivy")
+        if mpkb.status == ChannelStatus.FOUND.value:
+            self.assertEqual(len(ipkb), 2)
 
 
 if __name__ == "__main__":

@@ -15,15 +15,17 @@
 `wish-scout` 定位为一个**极薄提示词 + 强工程并发雷达**的编码前侦察组件，与 `grill-me` / `superpowers` / `gstack` / `/to-spec` 无缝配合、互不抢占职责：
 
 1. **零第三方依赖 Python 3.9+ 并发 CLI**（[`skills/wish-scout/cli/scout.py`](skills/wish-scout/cli/scout.py)）：仅用 Python 标准库，跨平台免 `jq`/Bash 依赖；原始抓包与草稿默认隔离在系统临时目录，绝不污染用户业务仓库。
-2. **正交六组渠道（`G0–G5`）× 三档深度（`D1 / D2 / D3`）**：
-   - **`G0` 本地与私有资产**：安全转义 `rg` / `git grep` 查当前仓；私有知识库 `private_kb` 默认关闭，必须显式 `--enable-private` 才启用。
-   - **`G1` 开源代码与包生态**：GitHub 常青树 `gh-evergreen` 与新生代 `gh-nextgen`、种子扩召回 `gh-topics`、缓存型 `awesome-list`（按需启用）、`npm`、`crates`、`ecosystems`。
-   - **`G2` 产品平替与行业趋势**：`selfh.st` 目录、`Show HN`。
-   - **`G3` AI / Agent 生态**：官方 `MCP Registry`（强制 `version=latest`）、`Hugging Face`（`models/datasets/spaces/papers`）、`ModelScope` OpenAPI v1（`models/datasets/mcp`）。
-   - **`G4` 社区排雷与供应链体检（`D2/D3`）**：支持多仓并发的 `gh-pitfalls`、`gh-inspect`（四维健康度：维护/Release/Bus Factor/文档与清单）、`hn-pitfalls`、`deps.dev v3 + ecosyste.ms + OSV.dev`、`OpenSSF Scorecard`、`endoflife.date v1`，以及按需 `lobsters`。
-   - **`G5` 文档与学术前沿**：`arXiv`、`Context7 v2`（`libs/search` + `context`）。
-3. **可插拔多协议侧车判别模型**（首选原生 **`typesafe` Jev System One**，同时兼容 `openai` / `anthropic` / `custom`）：执行 P0 防注入隔离、分桶重排、早停缺口路由与出厂论断核对；**连接前会先检查状态并询问用户配置协议、`api_base`、`model` 与 `api_key`**（也支持回复跳过、优雅降级为内置启发式规则）。
-4. **六态诚实与五路决策卡**：严格区分 `found` / `confirmed-zero` / `none-found` / `unavailable` / `disabled` / `unauthorized`；输出 `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` 决策卡后立即停等人工拍板。
+2. **30 个精简 CLI 独立渠道（`G0–G5`）× 两相分离（`discover`/`verify`）× 三档深度（`D1 / D2 / D3`）**：
+   - **`G0` 本地与私有资产**：安全转义 `rg` / `git grep` 查当前仓（授权后 `--include-history` 可查 `.scout/`）；私有知识库 `private_kb` 支持多目录 `SCOUT_PRIVATE_KB_DIRS`，必须显式 `--enable-private`。
+   - **`G1` 开源代码与包生态**：`gh-evergreen`、`gh-nextgen`、`gh-topics`（支持 `--topics` / `--seed-repos`）、按需 `awesome-list` 与 `awesome-diff`（近期提交新增线索）、`npm`、`crates`、`ecosystems`（`verify`）。
+   - **`G2` 产品平替与行业趋势**：`selfh.st` 目录、`Show HN`（支持 `--hn-sort`）、按需且支持关键词过滤的 `lobsters`。
+   - **`G3` AI / MCP / Skill / 模型生态**：拆分独立 ID 支持同批并发——官方 `mcp-registry`（`version=latest`）、免 Key `clawhub`、`hf-models`、`hf-datasets`、`hf-spaces`（按需）、`hf-papers`（默认 `/api/papers/search` 全库检索，日期查 `daily_papers`）、`modelscope-models`、`modelscope-datasets`、`modelscope-mcp`。
+   - **`G4` 社区排雷与供应链体检（`verify` / `D2–D3`）**：多仓 `gh-pitfalls`（`--pitfall-state all|open|closed`）、按候选名并发且自动加负面词/去引文的 `hn-pitfalls`、`gh-inspect`（四维健康度与根清单）、多包 `deps`（`deps.dev v3 + ecosyste.ms + OSV.dev`）、`scorecard`、`eol`。
+   - **`G5` 文档与学术预印本**：`arxiv`（`discover`，长词零命中自动放宽）、`context7` v2（`verify`，独立 `docs` 桶，可选 `CONTEXT7_API_KEY`）。
+   - **按需扩展配方层（[`skills/wish-scout/references/channel-recipes.md`](skills/wish-scout/references/channel-recipes.md)）**：付费搜索/读页（`Exa`/`Tavily`/`Brave`/`Jina Reader`/`Firecrawl`，同槽位互斥）、容器/系统包源（`Docker Hub`/`GHCR`/`Homebrew`/`Winget`）、`/llms.txt`、`DeepWiki MCP`、`Grep.app MCP`、平替雷达（`OpenAlternative`/`CNCF Landscape`/`ThoughtWorks Tech Radar`/`Star History`/`Product Hunt`/`AIToolnet`）、论坛（`Reddit`/`V2EX`/工程博客）、榜单评测（`SWE-bench`/`LMArena`/`Artificial Analysis`/`TechEmpower`/`ClickBench`）与官方标准（`IETF RFC`/`W3C`/`TC39`/`PEP`/`Rust RFCs`/`OpenAPI`/`MCP`/`agentskills.io`）。
+3. **动态路由、API Key 前置门禁与犹豫区确认**：`plan` / `preflight` 基于多标签 `--signals` 仅检查本轮命中渠道的凭据（`Tier A` 必填 Key / `Tier B` 私有授权 / `Tier C` 可选提额）与最多 4 个 `borderline_channels` 犹豫区渠道，单卡合并询问“配置 / 本次放弃 / 永久放弃（`channel-prefs --disable`）”；`D1` 不因未配侧车阻塞。
+4. **广度优先前置降噪与子智能体隔离**：内置渠道级 L0 清洗、CJK 2-gram 分词、跨渠道实体去重、Okapi **BM25 + RRF + MMR** 多样性重排与 `--format compact` 单行索引输出（配合 `inspect` 单条深读与 `ingest-external` 外部证据清洗入批）；`SKILL.md` 提供宿主无关的子智能体隔离与模型分级编排约定。
+5. **可插拔多协议侧车与五路决策卡**（首选 **`typesafe` Jev System One**，兼容 `openai` / `anthropic` / `custom`）：执行 P0 防注入隔离、分桶重排、早停缺口路由与论断/硬约束矩阵核验；严格披露六态并在输出 `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` 后停等人工拍板。
 
 ---
 
@@ -56,6 +58,10 @@ printf '%s' "$TYPESAFE_API_KEY" | python3 skills/wish-scout/cli/scout.py sidecar
   --model jev-latest \
   --api-key-stdin \
   --test
+
+# 查看路由规划、凭据预检或永久关闭不需要的 Key 渠道
+python3 skills/wish-scout/cli/scout.py plan --goal "MCP search" --query "mcp search" --intent ai_agent --depth D2 --host-search
+python3 skills/wish-scout/cli/scout.py channel-prefs --disable product-hunt tavily
 ```
 
 ---

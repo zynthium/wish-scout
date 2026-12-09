@@ -19,7 +19,7 @@ def run_curation_pipeline(
     excerpt_limit = DEPTH_EXCERPT_LIMITS.get(depth, 1200)
 
     screened, safety_trace = screen_items(batch.items, decision_client, excerpt_limit=excerpt_limit)
-    curated_buckets, rerank_trace = rerank_by_buckets(batch.query_spec, screened, decision_client)
+    curated_buckets, rerank_trace = rerank_by_buckets(batch.query_spec, screened, decision_client, excerpt_limit=excerpt_limit)
     named_gaps, stop_trace = decide_stop_or_dig(batch.query_spec, curated_buckets, decision_client)
 
     return CuratedEvidence(

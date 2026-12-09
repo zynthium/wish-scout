@@ -2,6 +2,19 @@
 
 All notable changes to `wish-scout` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Dynamic Planning, Credential Preflight & Channel Preferences (`plan`, `preflight`, `channel-prefs`)**: multi-label `--signals` routing, `--phase discover|verify` separation, `Core` / `Borderline` hesitation-zone planning, masked Tier A/B/C credential checks with `web_search` and `page_reader` mutual-exclusion suppression, and `0600` persisted opt-outs (`~/.config/wish-scout/preferences.json`).
+- **Independent AI Channels & Restored Zero-Key Collectors**: split `hf` into `hf-models`, `hf-datasets`, `hf-spaces`, `hf-papers` (switched keyword search to `huggingface.co/api/papers/search`, keeping `daily_papers` for `YYYY-MM-DD`) and `modelscope` into `modelscope-models`, `modelscope-datasets`, `modelscope-mcp`; restored `clawhub` (`G3`) and `awesome-diff` (`G1`).
+- **L0/L1 Pre-LLM Denoising & Context Control (`cli/middleware/text_utils.py`, `cli/middleware/formatting.py`, `inspect`, `ingest-external`)**: channel-aware L0 cleaners, ASCII + CJK bigram tokenization, canonical cross-channel deduplication (`via_channels` / `corroboration_count`), Okapi BM25 + RRF + MMR diversity reranking, `--format compact` single-line index view, full-excerpt `inspect`, and sanitized `ingest-external` batch merge for `verify`.
+- **Lazy-Loaded Extended Recipe Layer (`skills/wish-scout/references/channel-recipes.md`) & Sub-Agent Delegation Contract (`SKILL.md`)**: covers categories 0–8 (built-in baseline, notes MCP, paid searchers/readers, container/OS package registries, `/llms.txt`, DeepWiki/Grep.app MCP, aggregators/radars, forums, benchmarks, and official standards) on demand, plus host-agnostic sub-agent isolation and tiered model guidance.
+
+### Changed & Fixed
+- Moved `lobsters` to `G2` with query filtering; moved `context7` evidence into a dedicated `docs` bucket; moved preprint tier for `arxiv` / `hf-papers` to `community_report` (`peer_reviewed: false`); added multi-package `--packages`, `--eol-products`, `--topics`, `--crates-sort`, `--hn-sort`, `--pitfall-state`, `--pitfall-targets`, `--include-history`, and multi-dir `SCOUT_PRIVATE_KB_DIRS`.
+- Targeted `hn-pitfalls` per shortlisted candidate with automatic pitfall boolean hints and quote stripping; fixed `stop_router` fallback so generic `hn-pitfalls` alone no longer suppresses `DIG_DEEPER` for GitHub repos.
+- Fixed unauthenticated remote `typesafe` status reporting `configured: true`, prevented external-injection regexes from dropping trusted `local_repo` / `private_kb` snippets, added random suffixes to `run_id` and namespace deduplication in cross-batch merge, validated `draft.json` `verdict` enum and `hard_constraint_matrix` references in `verify`, fixed relative paths in `references/sidecar-protocol.md`, fixed `examples/decision-card.example.md` references, and synced `references/channel-routing.yaml` with automated drift checking.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

@@ -1,35 +1,50 @@
-# wish-scout v1.0 Orthogonal Channel Groups (G0-G5) & Depth Profiles (D1/D2/D3)
+# wish-scout v1.0 Orthogonal Channel Groups (G0-G5), Phases, Signals & Depth Profiles
 version: "1.0.0"
 
 defaults:
   depth: "D2"
+  phase: "auto"  # CLI discover/verify split recommended via --phase discover | verify
+  format: "json"  # Agent runs should pass --format compact for token efficiency
   timeout_seconds: 15.0
   gray_zone_low: 0.45
   gray_zone_high: 0.75
   bucket_quotas:
-    local: 4
-    evergreen: 4
-    nextgen: 4
-    alternative: 3
-    health: 8
-    pitfalls: 6
-    academic: 3
+    default: { local: 4, evergreen: 6, nextgen: 6, alternative: 4, docs: 4, health: 8, pitfalls: 6, academic: 4 }
+    discover: { local: 4, evergreen: 8, nextgen: 8, alternative: 6, docs: 4, health: 4, pitfalls: 4, academic: 6 }
+    verify: { local: 2, evergreen: 4, nextgen: 4, alternative: 2, docs: 6, health: 12, pitfalls: 8, academic: 2 }
+
+signals:
+  - code_lib
+  - selfhost_app
+  - mcp_tool
+  - agent_skill
+  - model_weights
+  - dataset
+  - academic_sota
+  - web_search
+  - page_read
+  - zh_ecosystem
+  - code_search
+  - private_assets
+  - containers
+  - benchmarks
+  - standards
 
 depth_profiles:
   D1:
-    label: "极速摸底（仅简介/README）"
+    label: "极速摸底（仅宽表简介，不阻断侧车）"
     excerpt_max_chars: 600
     allow_g4_pitfalls_and_supply_chain: false
     allow_second_round_dig: false
     strict_source_tier: false
   D2:
-    label: "标准选型（README + 4D体检 + 排雷 + OSV/Scorecard）"
+    label: "标准选型（discover 宽表 + verify 4D体检/排雷/OSV/Scorecard）"
     excerpt_max_chars: 1200
     allow_g4_pitfalls_and_supply_chain: true
     allow_second_round_dig: true
     strict_source_tier: false
   D3:
-    label: "源码级深挖（直读 manifest/核心源码证据）"
+    label: "源码级深挖（直读 manifest/核心源码证据，推荐并行子智能体）"
     excerpt_max_chars: 2000
     allow_g4_pitfalls_and_supply_chain: true
     allow_second_round_dig: true
@@ -39,47 +54,59 @@ groups:
   G0:
     name: "本地与私有资产"
     channels:
-      - { id: "local_repo", privacy: "local", default: true }
-      - { id: "private_kb", privacy: "private", default: false }
+      - { id: "local_repo", privacy: "local", phase: "discover", auth: "none" }
+      - { id: "private_kb", privacy: "private", phase: "discover", auth: "private" }
   G1:
     name: "开源代码与包生态"
     channels:
-      - { id: "gh-evergreen", privacy: "public", default: true }
-      - { id: "gh-nextgen", privacy: "public", default: true }
-      - { id: "gh-topics", privacy: "public", default: true }
-      - { id: "awesome-list", privacy: "public", opt_in: true }
-      - { id: "npm", privacy: "public", stacks: ["js", "ts", "node", "javascript", "typescript"] }
-      - { id: "crates", privacy: "public", stacks: ["rust", "cargo"] }
-      - { id: "ecosystems", privacy: "public", default: true }
+      - { id: "gh-evergreen", privacy: "public", phase: "discover", auth: "optional" }
+      - { id: "gh-nextgen", privacy: "public", phase: "discover", auth: "optional" }
+      - { id: "gh-topics", privacy: "public", phase: "discover", auth: "optional" }
+      - { id: "awesome-list", privacy: "public", phase: "discover", opt_in: true, auth: "optional" }
+      - { id: "awesome-diff", privacy: "public", phase: "discover", opt_in: true, auth: "optional" }
+      - { id: "npm", privacy: "public", phase: "discover", stacks: ["js", "ts", "node", "javascript", "typescript"], auth: "none" }
+      - { id: "crates", privacy: "public", phase: "discover", stacks: ["rust", "cargo"], auth: "none" }
+      - { id: "ecosystems", privacy: "public", phase: "verify", auth: "none" }
   G2:
     name: "产品平替与行业趋势"
     channels:
-      - { id: "selfhst", privacy: "public", default: true }
-      - { id: "hn-show", privacy: "public", default: true }
+      - { id: "selfhst", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "hn-show", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "lobsters", privacy: "public", phase: "discover", opt_in: true, auth: "none" }
   G3:
-    name: "AI / Agent 专属生态"
+    name: "AI / MCP / Skill / 模型生态"
     channels:
-      - { id: "mcp-registry", privacy: "public", default: true }
-      - { id: "hf", privacy: "public", default: true }
-      - { id: "modelscope", privacy: "public", default: true }
+      - { id: "mcp-registry", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "clawhub", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "hf-models", privacy: "public", phase: "discover", auth: "optional" }
+      - { id: "hf-datasets", privacy: "public", phase: "discover", auth: "optional" }
+      - { id: "hf-spaces", privacy: "public", phase: "discover", opt_in: true, auth: "optional" }
+      - { id: "hf-papers", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "modelscope-models", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "modelscope-datasets", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "modelscope-mcp", privacy: "public", phase: "discover", auth: "none" }
   G4:
-    name: "社区排雷与供应链体检"
+    name: "社区排雷与供应链体检（verify 阶段）"
     channels:
-      - { id: "gh-pitfalls", privacy: "public", deep_only: true }
-      - { id: "hn-pitfalls", privacy: "public", deep_only: true }
-      - { id: "lobsters", privacy: "public", deep_only: true, opt_in: true }
-      - { id: "gh-inspect", privacy: "public", deep_only: true }
-      - { id: "deps", privacy: "public", deep_only: true }
-      - { id: "scorecard", privacy: "public", deep_only: true }
-      - { id: "eol", privacy: "public", deep_only: true }
+      - { id: "gh-pitfalls", privacy: "public", phase: "verify", deep_only: true, auth: "optional" }
+      - { id: "hn-pitfalls", privacy: "public", phase: "verify", deep_only: true, auth: "none" }
+      - { id: "gh-inspect", privacy: "public", phase: "verify", deep_only: true, auth: "optional" }
+      - { id: "deps", privacy: "public", phase: "verify", deep_only: true, auth: "none" }
+      - { id: "scorecard", privacy: "public", phase: "verify", deep_only: true, auth: "none" }
+      - { id: "eol", privacy: "public", phase: "verify", deep_only: true, auth: "none" }
   G5:
-    name: "文档源码与学术标准"
+    name: "文档与学术预印本"
     channels:
-      - { id: "arxiv", privacy: "public", default: true }
-      - { id: "context7", privacy: "public", default: true }
+      - { id: "arxiv", privacy: "public", phase: "discover", auth: "none" }
+      - { id: "context7", privacy: "public", phase: "verify", auth: "optional" }
 
 intent_default_groups:
   code_lib: ["G0", "G1", "G4"]
-  ai_agent: ["G0", "G1", "G3", "G4"]
+  ai_agent: ["G0", "G1", "G3", "G4", "G5"]
   product_alt: ["G0", "G1", "G2", "G4"]
   infra: ["G0", "G1", "G2", "G4", "G5"]
+
+# Non-CLI MCP / MODEL_DRIVEN / HYBRID channels (paid searchers, container/OS registries,
+# aggregators, forums, benchmarks & official standards) live in references/channel-recipes.md
+# and are checked for credentials via `scout.py plan` / `scout.py preflight`.
+recipe_reference: "references/channel-recipes.md"

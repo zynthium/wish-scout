@@ -36,10 +36,10 @@ export TYPESAFE_API_KEY="jv_live_..."
 ### 方式 B：持久化到用户配置目录（`~/.config/wish-scout/sidecar.json`，权限 `0600`）
 ```bash
 # 查看脱敏配置状态
-python3 skills/wish-scout/cli/scout.py sidecar-status
+python3 <skill-dir>/cli/scout.py sidecar-status
 
 # 配置 TypeSafe AI Jev（通过 stdin 或 --api-key-file 安全传入密钥并立即连通性测试）
-printf '%s' "$TYPESAFE_API_KEY" | python3 skills/wish-scout/cli/scout.py sidecar-configure \
+printf '%s' "$TYPESAFE_API_KEY" | python3 <skill-dir>/cli/scout.py sidecar-configure \
   --protocol typesafe \
   --api-base https://api.typesafe.ai/v1 \
   --model jev-latest \
@@ -47,16 +47,16 @@ printf '%s' "$TYPESAFE_API_KEY" | python3 skills/wish-scout/cli/scout.py sidecar
   --test
 
 # 或使用密钥文件（例如 T3 Code secret delivery file）
-python3 skills/wish-scout/cli/scout.py sidecar-configure \
+python3 <skill-dir>/cli/scout.py sidecar-configure \
   --protocol typesafe \
   --api-key-file /path/to/key_file \
   --test
 
 # 仅测试当前配置连通性
-python3 skills/wish-scout/cli/scout.py sidecar-ping
+python3 <skill-dir>/cli/scout.py sidecar-ping
 
 # 清除本地保存的配置
-python3 skills/wish-scout/cli/scout.py sidecar-configure --clear
+python3 <skill-dir>/cli/scout.py sidecar-configure --clear
 ```
 
 ## 3. 中间件任务映射

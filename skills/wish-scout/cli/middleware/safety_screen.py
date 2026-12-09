@@ -78,7 +78,12 @@ def screen_items(
             results.append((item, label, wrapped, gray, is_external))
             continue
 
-        # Regex fallback (also covers any item missing from batch sidecar response)
+        # Trusted local/private repository snippets are never dropped by external-injection regexes
+        if not is_external:
+            results.append((item, SafetyLabel.SAFE.value, text, False, False))
+            continue
+
+        # Regex fallback (also covers any external item missing from batch sidecar response)
         if any(p.search(text) for p in INJECTION_PATTERNS):
             dropped += 1
             continue

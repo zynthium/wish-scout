@@ -32,6 +32,9 @@ class StopDecision(str, Enum):
     DIG_DEEPER = "DIG_DEEPER"
 
 
+VALID_VERDICTS = ("ADOPT", "COMPOSE", "ADAPT", "BUILD", "PIVOT-KILL")
+
+
 class ClaimLabel(str, Enum):
     SUPPORTED = "SUPPORTED"
     CONTRADICTED = "CONTRADICTED"
@@ -48,6 +51,8 @@ class QuerySpec:
     depth: str = DepthLevel.D2.value
     selected_groups: list[str] = field(default_factory=list)
     excluded_channels: list[str] = field(default_factory=list)
+    signals: list[str] = field(default_factory=list)
+    phase: str = "auto"  # auto | discover | verify
 
 
 @dataclass
@@ -99,6 +104,8 @@ class CollectBatch:
                 depth=qs.get("depth", DepthLevel.D2.value),
                 selected_groups=list(qs.get("selected_groups") or []),
                 excluded_channels=list(qs.get("excluded_channels") or []),
+                signals=list(qs.get("signals") or []),
+                phase=str(qs.get("phase") or "auto"),
             ),
             channels=[
                 ChannelRunMeta(
@@ -199,6 +206,11 @@ class DecisionCardDraft:
         for non_empty_key in ("run_id", "verdict"):
             if not isinstance(data[req_key := non_empty_key], str) or not data[req_key].strip():
                 raise ValueError(f"Required draft.json field '{req_key}' must be a non-empty string")
+        verdict_norm = data["verdict"].strip().upper()
+        if verdict_norm not in VALID_VERDICTS:
+            raise ValueError(
+                f"Invalid draft.json verdict '{data['verdict']}'. Expected one of: {', '.join(VALID_VERDICTS)}"
+            )
         if not isinstance(data["recommended_target"], str):
             raise ValueError("Required draft.json field 'recommended_target' must be a string")
 
@@ -224,7 +236,7 @@ class DecisionCardDraft:
 
         return cls(
             run_id=data["run_id"],
-            verdict=data["verdict"],
+            verdict=verdict_norm,
             recommended_target=data["recommended_target"],
             hard_constraint_matrix=list(data.get("hard_constraint_matrix") or []),
             claims=parsed_claims,

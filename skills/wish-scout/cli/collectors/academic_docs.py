@@ -25,10 +25,25 @@ def _build_arxiv_search_query(query: str) -> str:
     return " AND ".join(f"all:{t}" for t in terms[:5])
 
 
+def _fetch_arxiv_entries(search_q: str, max_results: int) -> tuple[list[ET.Element] | None, ChannelStatus, str]:
+    url = (
+        f"https://export.arxiv.org/api/query?search_query={urllib.parse.quote(search_q)}"
+        f"&sortBy=relevance&sortOrder=descending&max_results={max_results}"
+    )
+    raw_xml, status, _, note = http_get_text(url, headers={"Accept": "application/atom+xml"})
+    if status != ChannelStatus.FOUND or not raw_xml:
+        return None, status, note
+    try:
+        root = ET.fromstring(raw_xml)
+    except Exception as exc:
+        return None, ChannelStatus.UNAVAILABLE, f"XML parse error: {exc}"
+    return root.findall("atom:entry", ATOM_NS), ChannelStatus.FOUND, ""
+
+
 def collect_arxiv(
     run_id: str,
     query: str,
-    max_results: int = 5,
+    max_results: int = 6,
     excerpt_limit: int = 1200,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     channel = "arxiv"
@@ -36,20 +51,20 @@ def collect_arxiv(
     if not search_q:
         return ChannelRunMeta(channel, "G5", ChannelStatus.CONFIRMED_ZERO.value), []
 
-    url = (
-        f"https://export.arxiv.org/api/query?search_query={urllib.parse.quote(search_q)}"
-        f"&sortBy=relevance&sortOrder=descending&max_results={max_results}"
-    )
-    raw_xml, status, _, note = http_get_text(url, headers={"Accept": "application/atom+xml"})
-    if status != ChannelStatus.FOUND or not raw_xml:
+    entries, status, note = _fetch_arxiv_entries(search_q, max_results)
+    if status != ChannelStatus.FOUND or entries is None:
         return ChannelRunMeta(channel, "G5", status.value, note=note), []
 
-    try:
-        root = ET.fromstring(raw_xml)
-    except Exception as exc:
-        return ChannelRunMeta(channel, "G5", ChannelStatus.UNAVAILABLE.value, note=f"XML parse error: {exc}"), []
-
-    entries = root.findall("atom:entry", ATOM_NS)
+    relaxed_note = ""
+    plain_terms = [t for t in query.split() if len(t) >= 3]
+    is_plain = not re.search(r"\b(?:all|ti|au|abs|cat|id|AND|OR|ANDNOT)\b|[()\"]", query)
+    if not entries and is_plain and len(plain_terms) > 3:
+        core_terms = sorted(plain_terms, key=len, reverse=True)[:3]
+        fallback_q = " AND ".join(f"all:{t}" for t in core_terms)
+        fb_entries, fb_status, _ = _fetch_arxiv_entries(fallback_q, max_results)
+        if fb_status == ChannelStatus.FOUND and fb_entries:
+            entries = fb_entries
+            relaxed_note = f"relaxed_query={' '.join(core_terms)}"
     items: list[EvidenceItem] = []
     parsed_dump = []
     seen_ids: set[str] = set()
@@ -78,8 +93,8 @@ def collect_arxiv(
                 title=title or link,
                 source_url=link,
                 version_or_commit=published[:10],
-                evidence_tier="official_doc",
-                metrics={"published": published[:10], "categories": categories},
+                evidence_tier="community_report",
+                metrics={"published": published[:10], "categories": categories, "peer_reviewed": False},
                 content_excerpt=summary[:excerpt_limit],
             )
         )
@@ -87,7 +102,7 @@ def collect_arxiv(
     raw_path, sha = archive_json(run_id, channel, parsed_dump)
     if not items:
         return ChannelRunMeta(channel, "G5", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
-    return ChannelRunMeta(channel, "G5", ChannelStatus.FOUND.value, total_fetched=len(items), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha), items
+    return ChannelRunMeta(channel, "G5", ChannelStatus.FOUND.value, total_fetched=len(items), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha, note=relaxed_note), items
 
 
 def collect_context7(
@@ -130,7 +145,7 @@ def collect_context7(
             items.append(
                 EvidenceItem(
                     evidence_id=f"ev_c7_doc_{len(items) + 1}",
-                    bucket="evergreen",
+                    bucket="docs",
                     channel=channel,
                     title=str(s.get("codeTitle") or lib_id),
                     source_url=str(s.get("codeId") or f"https://context7.com{lib_id}"),
@@ -148,7 +163,7 @@ def collect_context7(
                 items.append(
                     EvidenceItem(
                         evidence_id=f"ev_c7_doc_{len(items) + 1}",
-                        bucket="evergreen",
+                        bucket="docs",
                         channel=channel,
                         title=str(s.get("breadcrumb") or "Documentation"),
                         source_url=str(s.get("pageId") or f"https://context7.com{lib_id}"),
@@ -189,7 +204,7 @@ def collect_context7(
     items = [
         EvidenceItem(
             evidence_id=f"ev_c7_{idx}",
-            bucket="evergreen",
+            bucket="docs",
             channel=channel,
             title=str(r.get("title") or r.get("id") or "unknown"),
             source_url=f"https://context7.com{r.get('id', '')}" if str(r.get("id", "")).startswith("/") else "",

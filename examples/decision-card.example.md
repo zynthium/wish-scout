@@ -12,16 +12,16 @@
   - `adbar/trafilatura`（[GitHub](https://github.com/adbar/trafilatura)，`v2.0.0`）
   - `SQLite 3.46+ FTS5`（标准库内置）
 - **渠道覆盖与六态披露**：
-  - 已命中（`found`）：`local_repo(0→confirmed-zero 已复核)`、`gh-evergreen(10)`、`gh-nextgen(8)`、`gh-inspect(2)`、`gh-pitfalls(14)`、`hn-pitfalls(6)`、`deps(2)`、`scorecard(2)`
+  - 已命中（`found`）：`gh-evergreen(10)`、`gh-nextgen(8)`、`mcp-registry(4)`、`gh-inspect(2)`、`gh-pitfalls(14)`、`hn-pitfalls(6)`、`deps(2)`、`scorecard(2)`
   - 确认零命中 / 缺页（`confirmed-zero` / `none-found`）：`local_repo(confirmed-zero)`、`gh-topics(confirmed-zero)`、`eol(confirmed-zero)`
-  - 用户主动排除 / 深度跳过 / Opt-in 未启用（`disabled`）：`crates` / `npm`（按 `--stack python` 过滤）、`awesome-list` / `lobsters`（`opt_in` 未启用）、`G3` / `G5`（按 `product_alt` 默认组未启用）
+  - 用户主动排除 / 深度跳过 / Opt-in 未启用（`disabled`）：`crates` / `npm`（按 `--stack python` 过滤）、`awesome-list` / `awesome-diff` / `lobsters`（`opt_in` 未启用）、`G5`（按 `selfhost_app, code_lib, mcp_tool` 信号未启用）
   - 限流、反爬或不可用（`unavailable`）：无
   - 未授权私有源（`unauthorized`）：`private_kb`（`requires_explicit_enable_private`，本轮按默认关闭）
 
 ## 1. 否决级硬约束核验
 | 硬约束 | 核验状态 | 证据来源与等级 |
 |---|---|---|
-| 单机 Linux 部署，无常驻外部向量库/消息队列 | `PASS` | `[ev_inspect_adbar_trafilatura]` / `[ev_evergreen_1]`（`source_code`：manifest 无外部守护进程依赖；SQLite 为单文件内置库） |
+| 单机 Linux 部署，无常驻外部向量库/消息队列 | `PASS` | `[ev_inspect_adbar_trafilatura]` / `[ev_gh_evergreen_1]`（`source_code`：manifest 无外部守护进程依赖；SQLite 为单文件内置库） |
 | 峰值内存 ≤ 1 GB（不含本地大模型推理） | `PARTIAL` | `[ev_pitfall_yt_dlp_2]`（`community_report`：长播客并发转码峰值需限流并发数为 1，待 Spike 实测） |
 | 开源许可兼容个人/自托管商业化无关 | `PASS` | `[ev_inspect_yt_dlp]`（`Unlicense`）、`[ev_inspect_adbar_trafilatura]`（`Apache-2.0`）（`source_code`：`pyproject.toml` / LICENSE 核验） |
 

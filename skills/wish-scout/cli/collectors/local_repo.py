@@ -27,6 +27,7 @@ def _search_tree(
     query: str,
     max_hits: int,
     excerpt_limit: int,
+    include_history: bool = False,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     if not root.exists():
         return ChannelRunMeta(channel, "G0", ChannelStatus.UNAVAILABLE.value, note=f"path not found: {root}"), []
@@ -47,8 +48,6 @@ def _search_tree(
             "--glob",
             "!.git/**",
             "--glob",
-            "!.scout/**",
-            "--glob",
             "!*.lock",
             "--glob",
             "!package-lock.json",
@@ -57,9 +56,22 @@ def _search_tree(
             "--glob",
             "!node_modules/**",
             "--glob",
+            "!.venv/**",
+            "--glob",
+            "!venv/**",
+            "--glob",
+            "!target/**",
+            "--glob",
+            "!__pycache__/**",
+            "--glob",
+            "!vendor/**",
+            "--glob",
+            "!.archify/**",
+            "--glob",
             "!dist/**",
             "--glob",
             "!build/**",
+            *([] if include_history else ["--glob", "!.scout/**"]),
             "--",
             escaped_pattern,
             str(root),
@@ -122,9 +134,18 @@ def collect_local_repo(
     repo_path: str = ".",
     max_hits: int = 8,
     excerpt_limit: int = 1200,
+    include_history: bool = False,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     root = Path(repo_path).resolve()
-    return _search_tree(root, "local_repo", "ev_local", query, max_hits=max_hits, excerpt_limit=excerpt_limit)
+    return _search_tree(
+        root,
+        "local_repo",
+        "ev_local",
+        query,
+        max_hits=max_hits,
+        excerpt_limit=excerpt_limit,
+        include_history=include_history,
+    )
 
 
 def collect_private_kb(
@@ -133,9 +154,51 @@ def collect_private_kb(
     max_hits: int = 6,
     excerpt_limit: int = 1200,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
-    """Opt-in G0 private KB search via SCOUT_PRIVATE_KB_DIR."""
-    raw_dir = (private_dir if private_dir is not None else os.environ.get("SCOUT_PRIVATE_KB_DIR", "")).strip()
-    if not raw_dir:
-        return ChannelRunMeta("private_kb", "G0", ChannelStatus.UNAVAILABLE.value, note="SCOUT_PRIVATE_KB_DIR not configured"), []
-    kb_path = Path(raw_dir).expanduser().resolve()
-    return _search_tree(kb_path, "private_kb", "ev_private", query, max_hits=max_hits, excerpt_limit=excerpt_limit)
+    """Opt-in G0 private KB search via SCOUT_PRIVATE_KB_DIRS (pathsep-separated) or SCOUT_PRIVATE_KB_DIR."""
+    if private_dir is not None:
+        raw_entries = [private_dir]
+    else:
+        multi = os.environ.get("SCOUT_PRIVATE_KB_DIRS", "").strip()
+        single = os.environ.get("SCOUT_PRIVATE_KB_DIR", "").strip()
+        raw_entries = [p for p in multi.split(os.pathsep) if p.strip()] if multi else ([single] if single else [])
+
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for entry in raw_entries:
+        resolved = Path(entry.strip()).expanduser().resolve()
+        if resolved not in seen_roots:
+            seen_roots.add(resolved)
+            roots.append(resolved)
+
+    if not roots:
+        return ChannelRunMeta("private_kb", "G0", ChannelStatus.UNAVAILABLE.value, note="SCOUT_PRIVATE_KB_DIR(S) not configured"), []
+    if len(roots) == 1:
+        return _search_tree(roots[0], "private_kb", "ev_private", query, max_hits=max_hits, excerpt_limit=excerpt_limit, include_history=True)
+
+    all_items: list[EvidenceItem] = []
+    notes: list[str] = []
+    total_fetched = 0
+    statuses: list[str] = []
+    for idx, kb_path in enumerate(roots, start=1):
+        meta, items = _search_tree(
+            kb_path,
+            "private_kb",
+            f"ev_private_d{idx}",
+            query,
+            max_hits=max(2, max_hits // len(roots) + 1),
+            excerpt_limit=excerpt_limit,
+            include_history=True,
+        )
+        statuses.append(meta.status)
+        total_fetched += meta.total_fetched
+        notes.append(f"{kb_path.name}:{meta.status}")
+        all_items.extend(items)
+
+    all_items = all_items[:max_hits]
+    if all_items:
+        agg = ChannelStatus.FOUND.value
+    elif all(s == ChannelStatus.CONFIRMED_ZERO.value for s in statuses):
+        agg = ChannelStatus.CONFIRMED_ZERO.value
+    else:
+        agg = ChannelStatus.UNAVAILABLE.value
+    return ChannelRunMeta("private_kb", "G0", agg, total_fetched=total_fetched, returned_count=len(all_items), note="; ".join(notes)), all_items

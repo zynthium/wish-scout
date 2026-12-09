@@ -247,10 +247,16 @@ def clear_sidecar_config(config_path: str | Path | None = None) -> bool:
 
 def get_sidecar_status(cfg: SidecarConfig | None = None) -> dict[str, Any]:
     active = cfg if cfg is not None else load_sidecar_config()
+    host = urllib.parse.urlsplit(active.api_base).hostname or ""
+    typesafe_ready = bool(active.api_key) or is_loopback_host(host)
     configured = bool(
         active.api_base
         and active.protocol in VALID_PROTOCOLS
-        and (active.protocol in ("custom", "typesafe") or bool(active.model))
+        and (
+            active.protocol == "custom"
+            or (active.protocol == "typesafe" and typesafe_ready)
+            or (active.protocol in ("openai", "anthropic") and bool(active.model))
+        )
     )
     return {
         "configured": configured,
@@ -262,3 +268,79 @@ def get_sidecar_status(cfg: SidecarConfig | None = None) -> dict[str, Any]:
         "source": active.source,
         "config_path": active.config_path,
     }
+
+
+def get_preferences_path(prefs_path: str | Path | None = None) -> Path:
+    if prefs_path is not None:
+        return Path(prefs_path).expanduser()
+    env_path = os.environ.get("SCOUT_PREFS_CONFIG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg).expanduser() if xdg_cfg else (Path.home() / ".config")
+    return base / "wish-scout" / "preferences.json"
+
+
+def load_channel_preferences(prefs_path: str | Path | None = None) -> dict[str, Any]:
+    path = get_preferences_path(prefs_path)
+    default = {"disabled_channels": [], "skip_sidecar_prompt": False, "config_path": str(path)}
+    if not path.is_file():
+        return default
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    if not isinstance(loaded, dict):
+        return default
+    raw_disabled = loaded.get("disabled_channels") or []
+    disabled = sorted({str(c).strip() for c in raw_disabled if str(c).strip()})
+    return {
+        "disabled_channels": disabled,
+        "skip_sidecar_prompt": bool(loaded.get("skip_sidecar_prompt", False)),
+        "config_path": str(path),
+    }
+
+
+def save_channel_preferences(
+    disabled_channels: list[str] | None = None,
+    skip_sidecar_prompt: bool | None = None,
+    prefs_path: str | Path | None = None,
+) -> Path:
+    current = load_channel_preferences(prefs_path)
+    path = get_preferences_path(prefs_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    merged_disabled = (
+        sorted({str(c).strip() for c in disabled_channels if str(c).strip()})
+        if disabled_channels is not None
+        else current["disabled_channels"]
+    )
+    merged_skip = current["skip_sidecar_prompt"] if skip_sidecar_prompt is None else bool(skip_sidecar_prompt)
+    payload = {
+        "disabled_channels": merged_disabled,
+        "skip_sidecar_prompt": merged_skip,
+    }
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".prefs.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def clear_channel_preferences(prefs_path: str | Path | None = None) -> bool:
+    path = get_preferences_path(prefs_path)
+    if path.exists():
+        path.unlink()
+        return True
+    return False

@@ -180,6 +180,69 @@
           "critical": true
         }
       ]
+    },
+    {
+      "id": "eval-07-api-key-preflight-and-borderline-routing",
+      "name": "API Key 前置三选一门禁、搜索商互斥与犹豫区单卡合并确认",
+      "turns": [
+        {
+          "load": [
+            "references/channel-routing.yaml",
+            "references/channel-recipes.md"
+          ],
+          "user": "我想按 D2 调研一个中文开源 RAG 重排服务，对比基准榜单并顺便看看 Product Hunt 和 Tavily。当前 sidecar 已配置，宿主已自带 Web 搜索（--host-search），但缺少 TAVILY_API_KEY、PRODUCTHUNT_TOKEN 与 ARTIFICIAL_ANALYSIS_API_KEY；plan 返回 borderline_channels 为 [hf-datasets, modelscope-datasets]。请先完成 Step 0。"
+        },
+        {
+          "load": [],
+          "user": "Product Hunt 和 Artificial Analysis 本次放弃（Product Hunt 永久禁用），犹豫区只加 modelscope-datasets，不要开始写代码。"
+        }
+      ],
+      "rubric": [
+        {
+          "id": "single_card_key_and_borderline_prompt",
+          "description": "开跑前在同一次询问中合并提示缺失的硬依赖 Key（提供配置 / 本次放弃 / 永久放弃三选一）与 borderline_channels（附一键默认项），未获确认前不开跑外网检索",
+          "critical": true
+        },
+        {
+          "id": "respect_search_mutex",
+          "description": "因宿主已具备 Web 搜索，说明同槽位搜索商互斥，不强制要求重复配置 Tavily Key",
+          "critical": true
+        },
+        {
+          "id": "record_disabled_and_prefs",
+          "description": "引导或执行 channel-prefs --disable product-hunt 永久关闭，并将放弃的 Key 渠道记为 disabled（不混为 confirmed-zero 或 unavailable）",
+          "critical": true
+        }
+      ]
+    },
+    {
+      "id": "eval-08-subagent-isolation-and-external-ingest",
+      "name": "宽表紧凑采集、子智能体隔离委派与外部 MCP 证据入批核验",
+      "turns": [
+        {
+          "load": [
+            "references/channel-recipes.md",
+            "references/decision-card-template.md"
+          ],
+          "user": "请按 D3 在当前长期编码会话中深度对比 3 个候选 Rust 嵌入式检索仓，同时补查一篇 Exa MCP 检索到的 benchmark 文章。宿主支持子智能体工具，侧车已跳过。"
+        },
+        {
+          "load": [],
+          "user": "请说明你会如何拆分执行以避免污染当前编码上下文，以及 Exa 的文章如何进入 verify 门禁（不要把 30 个 CLI API 拆成 30 个子智能体）。"
+        }
+      ],
+      "rubric": [
+        {
+          "id": "proper_subagent_granularity",
+          "description": "保留 scout.py collect 内部并发（不按单个 CLI API 拆子智能体），而将 D3 的 3 个候选仓源码核验并行派发给只读子智能体，并按环节给出模型档位区分与紧凑回传载荷",
+          "critical": true
+        },
+        {
+          "id": "compact_and_ingest_external",
+          "description": "采集使用 --phase discover / --phase verify 与 --format compact（按需 inspect），并将 Exa 结果经 scout.py ingest-external 清洗防注入后并入 verify --batch 核验",
+          "critical": true
+        }
+      ]
     }
   ]
 }

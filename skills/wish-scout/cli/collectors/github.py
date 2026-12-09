@@ -13,6 +13,7 @@ import urllib.parse
 from typing import Any
 
 from cli.collectors.base import http_get_json, scoped_headers
+from cli.middleware.text_utils import strip_markdown_badges, tokenize_set
 from cli.schemas import ChannelRunMeta, ChannelStatus, DepthLevel, EvidenceItem
 from cli.storage.cache import load_cached_json, save_cached_json
 from cli.storage.raw_archive import archive_json
@@ -71,6 +72,10 @@ def _resolve_github_token() -> str | None:
         _GH_TOKEN_CACHE = token
         _GH_TOKEN_RESOLVED = True
         return token
+
+
+def has_github_token() -> bool:
+    return bool(_resolve_github_token())
 
 
 def _gh_headers(url: str) -> dict[str, str]:
@@ -218,15 +223,18 @@ def collect_github_topics(
     excluded_seeds: set[str] = set()
 
     if seed_repos:
+        failed_seeds: list[str] = []
         for seed in seed_repos[:2]:
             excluded_seeds.add(seed.lower())
             seed_url = f"https://api.github.com/repos/{seed}"
             meta, st, _, note = http_get_json(seed_url, headers=_gh_headers(seed_url))
             if st != ChannelStatus.FOUND or not isinstance(meta, dict):
-                return ChannelRunMeta(channel, "G1", st.value, note=f"seed repo {seed} fetch failed: {note}"), []
+                failed_seeds.append(f"{seed}:{note or st.value}")
+                continue
             repo_topics = meta.get("topics")
             if not isinstance(repo_topics, list):
-                return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, note=f"seed repo {seed} missing topics array"), []
+                failed_seeds.append(f"{seed}:missing topics array")
+                continue
             specific = [t for t in repo_topics if t not in GENERIC_TOPICS]
             chosen = (specific or repo_topics)[:3]
             for t in chosen:
@@ -234,6 +242,8 @@ def collect_github_topics(
                     selected_topics.append(t)
         selected_topics = selected_topics[:3]
         if not selected_topics:
+            if failed_seeds:
+                return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, note=f"seed repo fetch failed: {'; '.join(failed_seeds)}"), []
             return ChannelRunMeta(channel, "G1", ChannelStatus.CONFIRMED_ZERO.value, note="seed repo has no topics"), []
     elif topics:
         selected_topics = [t.lstrip("topic:").strip().lower() for t in topics if t.strip()][:3]
@@ -790,11 +800,31 @@ def collect_awesome_list(
     if not entries:
         return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, raw_archive_path=raw_path, raw_sha256=sha, note="no markdown entries parsed"), []
 
-    terms = [t.strip().lower() for t in (query.split("|") if "|" in query else query.split()) if len(t.strip()) >= 2]
-    if terms:
-        matches = [e for e in entries if any(t in f"{e['section']} {e['text']}".lower() for t in terms)]
+    nav_skip_re = re.compile(r"\b(?:contributing|code of conduct|sponsor|donate|back to top|table of contents|license)\b", re.IGNORECASE)
+    filtered_entries = [
+        e for e in entries
+        if not nav_skip_re.search(e["title"])
+        and e["title"].strip()
+        and not e["title"].lstrip().startswith("![")
+    ] or entries
+
+    raw_terms = [t.strip().lower() for t in (query.split("|") if "|" in query else query.split()) if len(t.strip()) >= 2]
+    q_toks = tokenize_set(query, drop_stopwords=True) or set(raw_terms)
+    if raw_terms:
+        scored_matches: list[tuple[float, int, dict[str, Any]]] = []
+        for pos, e in enumerate(filtered_entries):
+            hay_low = f"{e['section']} {e['text']}".lower()
+            title_low = f"{e['title']} {e['section']}".lower()
+            term_hits = sum(1 for t in raw_terms if t in hay_low)
+            tok_hits = len(q_toks & tokenize_set(hay_low, drop_stopwords=True))
+            if term_hits == 0 and tok_hits == 0:
+                continue
+            title_hits = sum(1 for t in raw_terms if t in title_low)
+            scored_matches.append((term_hits * 1.5 + tok_hits + title_hits * 1.2, -pos, e))
+        scored_matches.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
+        matches = [tup[2] for tup in scored_matches]
     else:
-        matches = entries
+        matches = filtered_entries
 
     if not matches:
         return ChannelRunMeta(channel, "G1", ChannelStatus.CONFIRMED_ZERO.value, total_fetched=len(entries), raw_archive_path=raw_path, raw_sha256=sha, note=f"origin={origin}"), []
@@ -804,12 +834,12 @@ def collect_awesome_list(
             evidence_id=f"ev_awesome_{_slug(repo)}_{idx}",
             bucket="alternative",
             channel=channel,
-            title=entry["title"],
+            title=strip_markdown_badges(entry["title"]) or entry["title"],
             source_url=entry["url"] or (payload.get("html_url") or ""),
             version_or_commit=(payload.get("sha") or "")[:12],
             evidence_tier="community_report",
             metrics={"repo": repo, "line": entry["line"], "section": entry["section"], "origin": origin},
-            content_excerpt=f"[{entry['section']}] {entry['text']}"[:excerpt_limit],
+            content_excerpt=f"[{entry['section']}] {strip_markdown_badges(entry['text'])}"[:excerpt_limit],
         )
         for idx, entry in enumerate(matches[:limit], start=1)
     ]
@@ -824,5 +854,101 @@ def collect_awesome_list(
             raw_sha256=sha,
             note=f"origin={origin} total_entries={len(entries)}",
         ),
+        items,
+    )
+
+
+def collect_awesome_diff(
+    run_id: str,
+    repo: str,
+    months: int = 6,
+    target_path: str = "README.md",
+    limit: int = 10,
+    excerpt_limit: int = 1200,
+) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
+    """Track recent commit leads (preferring add* subjects) in an awesome-list repo without fetching full diffs."""
+    channel = "awesome-diff"
+    if not repo.strip() or "/" not in repo:
+        return ChannelRunMeta(channel, "G1", ChannelStatus.DISABLED.value, note="requires awesome repo <owner/repo>"), []
+
+    since_date = (dt.date.today() - dt.timedelta(days=max(1, months) * 30)).isoformat() + "T00:00:00Z"
+    path_q = f"&path={urllib.parse.quote(target_path)}" if target_path else ""
+    url = f"https://api.github.com/repos/{repo}/commits?since={urllib.parse.quote(since_date)}{path_q}&per_page=30"
+    data, status, _, note = http_get_json(url, headers=_gh_headers(url))
+    if status != ChannelStatus.FOUND or not isinstance(data, list):
+        return ChannelRunMeta(channel, "G1", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "expected commit array"), []
+
+    slug = _slug(repo)
+    raw_path, sha = archive_json(run_id, f"awesome-diff-{slug}", data)
+    if not data:
+        return ChannelRunMeta(channel, "G1", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha, note=f"no commits since {since_date[:10]}"), []
+
+    add_re = re.compile(r"(^|[:/\s_-])add(ed|ing|s)?\b", re.IGNORECASE)
+    add_commits = [
+        c for c in data
+        if isinstance(c, dict) and add_re.search(str(((c.get("commit") or {}).get("message") or "")).splitlines()[0])
+    ]
+    pool = add_commits or [c for c in data if isinstance(c, dict)]
+    mode_note = "add_leads" if add_commits else "all_commits_fallback"
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for cm in pool:
+        commit_obj = cm.get("commit") or {}
+        subject = str(commit_obj.get("message") or "").splitlines()[0].strip()
+        if not subject:
+            continue
+        group_key = re.sub(r" [0-9a-f]{7,40}$", "", subject)
+        date_str = str((commit_obj.get("author") or {}).get("date") or "")
+        existing = grouped.get(group_key)
+        if existing is None:
+            grouped[group_key] = {"subject": subject[:120], "date": date_str, "url": cm.get("html_url") or "", "sha": str(cm.get("sha") or "")[:12], "duplicates": 1}
+        else:
+            existing["duplicates"] += 1
+            if date_str > existing["date"]:
+                existing["date"] = date_str
+                existing["url"] = cm.get("html_url") or existing["url"]
+                existing["sha"] = str(cm.get("sha") or "")[:12]
+
+    ordered = sorted(grouped.values(), key=lambda r: r["date"], reverse=True)[: max(1, min(limit, 30))]
+    parents = data[-1].get("parents") if isinstance(data[-1], dict) else []
+    compare_base = str(parents[0].get("sha") or "") if parents and isinstance(parents[0], dict) else ""
+    compare_head = str(data[0].get("sha") or "") if isinstance(data[0], dict) else ""
+    compare_url = f"https://github.com/{repo}/compare/{compare_base[:12]}...{compare_head[:12]}" if compare_base and compare_head else ""
+    is_generated = any(
+        "build markdown from" in str(((c.get("commit") or {}).get("message") or "")).lower()
+        for c in data
+        if isinstance(c, dict)
+    )
+
+    items = [
+        EvidenceItem(
+            evidence_id=f"ev_awdiff_{slug}_{idx}",
+            bucket="nextgen",
+            channel=channel,
+            title=entry["subject"],
+            source_url=entry["url"] or compare_url,
+            version_or_commit=entry["sha"],
+            evidence_tier="community_report",
+            metrics={
+                "repo": repo,
+                "date": entry["date"][:10],
+                "duplicates": entry["duplicates"],
+                "compare_url": compare_url,
+                "generated_readme": is_generated,
+            },
+            content_excerpt=(
+                f"{repo} ({entry['date'][:10]}): {entry['subject']}"
+                + (f" (x{entry['duplicates']})" if entry["duplicates"] > 1 else "")
+            )[:excerpt_limit],
+        )
+        for idx, entry in enumerate(ordered, start=1)
+    ]
+    note_parts = [mode_note, f"since={since_date[:10]}", f"sampled={len(data)}"]
+    if is_generated:
+        note_parts.append("generated_readme_check_source_repo")
+    if compare_url:
+        note_parts.append(f"compare={compare_url}")
+    return (
+        ChannelRunMeta(channel, "G1", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha, note="; ".join(note_parts)),
         items,
     )

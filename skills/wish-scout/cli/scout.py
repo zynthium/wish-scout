@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wish-scout v1.0 CLI entrypoint (G0-G5 channels, D1/D2/D3 depth, multi-protocol sidecar)."""
+"""wish-scout v1.0 CLI entrypoint (G0-G5 channels, signal/phase routing, preflight, L0/L1 denoising & sidecar)."""
 from __future__ import annotations
 
 import argparse
@@ -7,8 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable
+import uuid
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -16,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from cli.collectors.academic_docs import collect_arxiv, collect_context7
 from cli.collectors.ecosystem_ai import (
+    collect_clawhub,
     collect_hf,
     collect_hn,
     collect_lobsters,
@@ -25,11 +28,13 @@ from cli.collectors.ecosystem_ai import (
 )
 from cli.collectors.github import (
     check_rate_limit,
+    collect_awesome_diff,
     collect_awesome_list,
     collect_github_inspect,
     collect_github_pitfalls,
     collect_github_repos,
     collect_github_topics,
+    has_github_token,
 )
 from cli.collectors.local_repo import collect_local_repo, collect_private_kb
 from cli.collectors.registries import (
@@ -39,12 +44,31 @@ from cli.collectors.registries import (
     collect_eol,
     collect_npm,
     collect_scorecard,
+    parse_package_spec,
 )
-from cli.config import clear_sidecar_config, get_sidecar_status, load_sidecar_config, save_sidecar_config
+from cli.config import (
+    clear_channel_preferences,
+    clear_sidecar_config,
+    get_sidecar_status,
+    load_channel_preferences,
+    load_sidecar_config,
+    save_channel_preferences,
+    save_sidecar_config,
+)
 from cli.middleware.claim_verifier import verify_decision_card
 from cli.middleware.decision_client import DecisionModelClient
+from cli.middleware.formatting import format_curated_compact
 from cli.middleware.pipeline import run_curation_pipeline
-from cli.routing import DEPTH_EXCERPT_LIMITS, list_catalog_summary, resolve_channels
+from cli.middleware.safety_screen import screen_items
+from cli.middleware.text_utils import clean_excerpt
+from cli.routing import (
+    DEPTH_EXCERPT_LIMITS,
+    VALID_SIGNALS,
+    list_catalog_summary,
+    list_recipe_catalog_summary,
+    plan_channels,
+    resolve_channels,
+)
 from cli.schemas import (
     ChannelRunMeta,
     ChannelStatus,
@@ -53,8 +77,7 @@ from cli.schemas import (
     EvidenceItem,
     QuerySpec,
 )
-from cli.storage.raw_archive import archive_json
-
+from cli.storage.raw_archive import archive_json, get_raw_dir
 
 LOBSTERS_TAG_ALIASES: dict[str, str] = {
     "js": "javascript",
@@ -82,6 +105,9 @@ EOL_PRODUCT_ALIASES: dict[str, str] = {
     "postgres": "postgresql",
     "k8s": "kubernetes",
 }
+
+_VALID_TIERS = {"source_code", "runtime_test", "official_doc", "community_report", "source_metadata"}
+_VALID_BUCKETS = {"local", "evergreen", "nextgen", "alternative", "docs", "health", "pitfalls", "academic"}
 
 
 def _normalize_lobsters_tag(stack: list[str]) -> str:
@@ -116,6 +142,27 @@ def _infer_ecosystem(explicit: str, tech_stack: list[str]) -> str:
     return "npm"
 
 
+def _collect_package_specs(args: argparse.Namespace) -> list[tuple[str, str, str]]:
+    raw_list: list[str] = []
+    if getattr(args, "packages", None):
+        raw_list.extend(str(p).strip() for p in args.packages if str(p).strip())
+    if getattr(args, "package", "").strip():
+        single = args.package.strip()
+        if args.package_version.strip() and "@" not in single[1:]:
+            single = f"{single}@{args.package_version.strip()}"
+        if args.ecosystem.strip() and ":" not in single:
+            single = f"{args.ecosystem.strip()}:{single}"
+        raw_list.append(single)
+    seen: set[tuple[str, str, str]] = set()
+    parsed: list[tuple[str, str, str]] = []
+    for raw in raw_list:
+        spec = parse_package_spec(raw, default_eco=getattr(args, "ecosystem", ""), default_version=getattr(args, "package_version", ""))
+        if spec[1] and spec not in seen:
+            seen.add(spec)
+            parsed.append(spec)
+    return parsed[:5]
+
+
 def _run_multi_target_channel(
     channel_id: str,
     group: str,
@@ -126,22 +173,25 @@ def _run_multi_target_channel(
     if not clean_targets:
         return ChannelRunMeta(channel_id, group, ChannelStatus.DISABLED.value, note="no targets supplied"), []
 
-    results: list[tuple[str, ChannelRunMeta, list[EvidenceItem]]] = []
+    by_idx: dict[int, tuple[ChannelRunMeta, list[EvidenceItem]]] = {}
     if len(clean_targets) == 1:
-        meta, items = worker(clean_targets[0])
-        results.append((clean_targets[0], meta, items))
+        by_idx[0] = worker(clean_targets[0])
     else:
         with ThreadPoolExecutor(max_workers=min(5, len(clean_targets))) as pool:
-            futs = {pool.submit(worker, tgt): tgt for tgt in clean_targets}
+            futs = {pool.submit(worker, tgt): idx for idx, tgt in enumerate(clean_targets)}
             for fut in as_completed(futs):
-                tgt = futs[fut]
-                meta, items = fut.result()
-                results.append((tgt, meta, items))
+                idx = futs[fut]
+                tgt = clean_targets[idx]
+                try:
+                    by_idx[idx] = fut.result()
+                except Exception as exc:
+                    by_idx[idx] = (ChannelRunMeta(channel_id, group, ChannelStatus.UNAVAILABLE.value, note=f"{tgt}: {str(exc)[:140]}"), [])
 
     all_items: list[EvidenceItem] = []
     metas: list[ChannelRunMeta] = []
     notes: list[str] = []
-    for tgt, meta, items in results:
+    for idx, tgt in enumerate(clean_targets):
+        meta, items = by_idx[idx]
         metas.append(meta)
         all_items.extend(items)
         notes.append(f"{tgt}:{meta.status}" + (f"({meta.note})" if meta.note else ""))
@@ -182,7 +232,12 @@ def _build_collector_task(
     excerpt_limit: int,
 ) -> Callable[[], tuple[ChannelRunMeta, list[EvidenceItem]]] | None:
     if ch_id == "local_repo":
-        return lambda: collect_local_repo(spec.query, repo_path=args.repo_path, excerpt_limit=excerpt_limit)
+        return lambda: collect_local_repo(
+            spec.query,
+            repo_path=args.repo_path,
+            excerpt_limit=excerpt_limit,
+            include_history=bool(args.include_history),
+        )
     if ch_id == "private_kb":
         return lambda: collect_private_kb(spec.query, excerpt_limit=excerpt_limit)
     if ch_id == "gh-evergreen":
@@ -194,6 +249,7 @@ def _build_collector_task(
             run_id,
             spec.query,
             seed_repos=args.seed_repos or None,
+            topics=args.topics or None,
             excerpt_limit=excerpt_limit,
         )
     if ch_id == "awesome-list":
@@ -208,72 +264,128 @@ def _build_collector_task(
             args.awesome_repos[:3],
             lambda repo: collect_awesome_list(run_id, repo, query=spec.query, excerpt_limit=excerpt_limit),
         )
+    if ch_id == "awesome-diff":
+        if not args.awesome_repos:
+            return lambda: (
+                ChannelRunMeta("awesome-diff", "G1", ChannelStatus.DISABLED.value, note="requires --awesome-repos <owner/repo>"),
+                [],
+            )
+        return lambda: _run_multi_target_channel(
+            "awesome-diff",
+            "G1",
+            args.awesome_repos[:3],
+            lambda repo: collect_awesome_diff(
+                run_id,
+                repo,
+                months=args.awesome_months,
+                target_path=args.awesome_path,
+                excerpt_limit=excerpt_limit,
+            ),
+        )
     if ch_id == "npm":
         return lambda: collect_npm(run_id, spec.query, excerpt_limit=excerpt_limit)
     if ch_id == "crates":
-        return lambda: collect_crates(run_id, spec.query, excerpt_limit=excerpt_limit)
+        return lambda: collect_crates(run_id, spec.query, sort=args.crates_sort, excerpt_limit=excerpt_limit)
     if ch_id == "ecosystems":
-        if not args.package.strip():
+        pkg_specs = _collect_package_specs(args)
+        if not pkg_specs:
             return lambda: (
-                ChannelRunMeta("ecosystems", "G1", ChannelStatus.DISABLED.value, note="requires --package for exact lookup"),
+                ChannelRunMeta("ecosystems", "G1", ChannelStatus.DISABLED.value, note="requires --package(s) for exact lookup"),
                 [],
             )
-        return lambda: collect_ecosystems(
-            run_id,
-            args.package,
-            ecosystem=args.ecosystem,
-            excerpt_limit=excerpt_limit,
+        return lambda: _run_multi_target_channel(
+            "ecosystems",
+            "G1",
+            [f"{e}:{p}" if e else p for e, p, _v in pkg_specs],
+            lambda raw: collect_ecosystems(
+                run_id,
+                parse_package_spec(raw)[1],
+                ecosystem=parse_package_spec(raw)[0],
+                excerpt_limit=excerpt_limit,
+            ),
         )
     if ch_id == "selfhst":
         return lambda: collect_selfhst(run_id, spec.query, excerpt_limit=excerpt_limit)
     if ch_id == "hn-show":
-        return lambda: collect_hn(run_id, spec.query, mode="show", excerpt_limit=excerpt_limit)
+        return lambda: collect_hn(run_id, spec.query, mode="show", sort=args.hn_sort, excerpt_limit=excerpt_limit)
     if ch_id == "hn-pitfalls":
+        targets = [t.strip() for t in (args.pitfall_targets or []) if t.strip()]
+        if not targets and args.target_repos:
+            targets = [r.strip().split("/")[-1] for r in args.target_repos if r.strip()]
+        targets = list(dict.fromkeys(targets))[:4]
+        if targets:
+            return lambda: _run_multi_target_channel(
+                "hn-pitfalls",
+                "G4",
+                targets,
+                lambda tgt: collect_hn(run_id, tgt, mode="pitfalls", hits=5, excerpt_limit=excerpt_limit, target_label=tgt),
+            )
         return lambda: collect_hn(run_id, spec.query, mode="pitfalls", excerpt_limit=excerpt_limit)
     if ch_id == "lobsters":
         return lambda: collect_lobsters(
             run_id,
             _normalize_lobsters_tag(spec.tech_stack),
+            query=spec.query,
             excerpt_limit=excerpt_limit,
         )
     if ch_id == "mcp-registry":
         return lambda: collect_mcp_registry(run_id, spec.query, excerpt_limit=excerpt_limit)
-    if ch_id == "hf":
-        return lambda: collect_hf(run_id, spec.query, kind=args.hf_kind, excerpt_limit=excerpt_limit)
-    if ch_id == "modelscope":
-        return lambda: collect_modelscope(run_id, spec.query, kind=args.ms_kind, excerpt_limit=excerpt_limit)
+    if ch_id == "clawhub":
+        return lambda: collect_clawhub(run_id, spec.query, excerpt_limit=excerpt_limit)
+    if ch_id.startswith("hf-"):
+        kind = ch_id.split("-", 1)[1]
+        return lambda k=kind: collect_hf(run_id, spec.query, kind=k, excerpt_limit=excerpt_limit)
+    if ch_id.startswith("modelscope-"):
+        kind = ch_id.split("-", 1)[1]
+        return lambda k=kind: collect_modelscope(run_id, spec.query, kind=k, excerpt_limit=excerpt_limit)
     if ch_id == "arxiv":
         return lambda: collect_arxiv(run_id, spec.query, excerpt_limit=excerpt_limit)
     if ch_id == "context7":
         c7_lib = (args.context7_lib or "").strip()
+        if not c7_lib and spec.phase == "verify":
+            return lambda: (
+                ChannelRunMeta("context7", "G5", ChannelStatus.DISABLED.value, note="requires --context7-lib for targeted doc lookup"),
+                [],
+            )
         if c7_lib.startswith("/"):
             return lambda: collect_context7(run_id, spec.query, library_id=c7_lib, excerpt_limit=excerpt_limit)
         return lambda: collect_context7(run_id, spec.query, library_name=c7_lib, excerpt_limit=excerpt_limit)
     if ch_id == "eol":
-        product = _normalize_eol_product(args.package, spec.tech_stack)
-        if not product:
+        raw_products = [p.strip() for p in (args.eol_products or []) if p.strip()]
+        if not raw_products:
+            pkg_specs = _collect_package_specs(args)
+            raw_products = [p for _e, p, _v in pkg_specs]
+        products = list(dict.fromkeys(_normalize_eol_product(p, []) for p in raw_products if p.strip()))[:5]
+        products = [p for p in products if p]
+        if not products:
             return lambda: (
-                ChannelRunMeta("eol", "G4", ChannelStatus.DISABLED.value, note="requires --package or --stack for EOL check"),
+                ChannelRunMeta("eol", "G4", ChannelStatus.DISABLED.value, note="requires --eol-products or --package(s) for targeted EOL check"),
                 [],
             )
-        return lambda: collect_eol(run_id, product)
+        return lambda: _run_multi_target_channel("eol", "G4", products, lambda prod: collect_eol(run_id, prod))
     if ch_id == "deps":
-        if not args.package.strip():
+        pkg_specs = _collect_package_specs(args)
+        if not pkg_specs:
             return lambda: (
-                ChannelRunMeta("deps", "G4", ChannelStatus.DISABLED.value, note="requires --package for targeted check"),
+                ChannelRunMeta("deps", "G4", ChannelStatus.DISABLED.value, note="requires --package(s) for targeted check"),
                 [],
             )
-        eco = _infer_ecosystem(args.ecosystem, spec.tech_stack)
-        return lambda: collect_deps_and_osv(run_id, eco, args.package, version=args.package_version)
+
+        def _run_dep(raw: str) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
+            eco, pkg, ver = parse_package_spec(raw)
+            return collect_deps_and_osv(run_id, _infer_ecosystem(eco, spec.tech_stack), pkg, version=ver)
+
+        labels = [f"{e}:{p}@{v}" if (e and v) else (f"{e}:{p}" if e else (f"{p}@{v}" if v else p)) for e, p, v in pkg_specs]
+        return lambda: _run_multi_target_channel("deps", "G4", labels, _run_dep)
     if ch_id in ("gh-pitfalls", "gh-inspect", "scorecard"):
         repos = [r.strip() for r in (args.target_repos or []) if r.strip()][:5]
         if not repos:
             return lambda c=ch_id: (
-                ChannelRunMeta(c, "G4", ChannelStatus.DISABLED.value, note="requires --target-repos (owner/repo) for deep pass"),
+                ChannelRunMeta(c, "G4", ChannelStatus.DISABLED.value, note="requires --target-repos (owner/repo) for verify pass"),
                 [],
             )
         if ch_id == "gh-pitfalls":
-            return lambda: collect_github_pitfalls(run_id, repos, excerpt_limit=excerpt_limit)
+            return lambda: collect_github_pitfalls(run_id, repos, state=args.pitfall_state, excerpt_limit=excerpt_limit)
         if ch_id == "gh-inspect":
             return lambda: _run_multi_target_channel(
                 "gh-inspect",
@@ -291,14 +403,24 @@ def _build_collector_task(
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
-    run_id = args.run_id or f"scout_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    run_id = args.run_id or f"scout_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     include_channels = list(args.include_channels or [])
     exclude_channels = list(args.exclude_channels or [])
-    if args.awesome_repos and "awesome-list" not in include_channels and "awesome-list" not in exclude_channels:
+    if args.awesome_repos and "awesome-list" not in include_channels and "awesome-diff" not in include_channels and "awesome-list" not in exclude_channels:
         include_channels.append("awesome-list")
     if args.context7_lib.strip() and "context7" not in include_channels and "context7" not in exclude_channels:
         include_channels.append("context7")
+    if args.hf_kind:
+        hf_ch = f"hf-{args.hf_kind}"
+        if hf_ch not in include_channels and hf_ch not in exclude_channels:
+            include_channels.append(hf_ch)
+    if args.ms_kind:
+        ms_ch = f"modelscope-{args.ms_kind}"
+        if ms_ch not in include_channels and ms_ch not in exclude_channels:
+            include_channels.append(ms_ch)
 
+    prefs = {"disabled_channels": []} if args.ignore_prefs else load_channel_preferences()
+    strict_stack = args.phase == "discover" or bool(args.signals)
     active_defs, skipped_metas = resolve_channels(
         intent=args.intent,
         tech_stack=args.stack or [],
@@ -308,6 +430,10 @@ def cmd_collect(args: argparse.Namespace) -> int:
         include_channels=include_channels or None,
         exclude_channels=exclude_channels or None,
         enable_private=args.enable_private,
+        signals=args.signals or None,
+        phase=args.phase,
+        permanently_disabled=prefs.get("disabled_channels") or None,
+        strict_stack=strict_stack,
     )
     spec = QuerySpec(
         goal=args.goal,
@@ -318,33 +444,238 @@ def cmd_collect(args: argparse.Namespace) -> int:
         depth=args.depth,
         selected_groups=sorted({c.group for c in active_defs}),
         excluded_channels=exclude_channels,
+        signals=[s.lower() for s in (args.signals or [])],
+        phase=args.phase,
     )
     excerpt_limit = DEPTH_EXCERPT_LIMITS.get(args.depth, 1200)
     batch = CollectBatch(run_id=run_id, query_spec=spec, channels=list(skipped_metas))
 
-    tasks: list[tuple[str, Callable[[], tuple[ChannelRunMeta, list[EvidenceItem]]]]] = []
+    tasks: list[tuple[str, str, Callable[[], tuple[ChannelRunMeta, list[EvidenceItem]]]]] = []
     for ch in active_defs:
         fn = _build_collector_task(ch.id, run_id, spec, args, excerpt_limit)
         if fn:
-            tasks.append((ch.id, fn))
+            tasks.append((ch.id, ch.group, fn))
 
     if tasks:
         with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
-            futures = {pool.submit(fn): name for name, fn in tasks}
+            futures = {pool.submit(fn): (name, grp) for name, grp, fn in tasks}
             for fut in as_completed(futures):
-                meta, items = fut.result()
+                name, grp = futures[fut]
+                try:
+                    meta, items = fut.result()
+                except Exception as exc:
+                    meta = ChannelRunMeta(name, grp, ChannelStatus.UNAVAILABLE.value, note=f"collector exception: {str(exc)[:160]}")
+                    items = []
                 batch.channels.append(meta)
                 batch.items.extend(items)
 
     batch_path, _ = archive_json(run_id, "collect_batch", batch.to_dict())
+    curated_target = str(get_raw_dir(run_id) / "curated_evidence.json")
     client = DecisionModelClient(disabled=args.no_sidecar)
-    curated = run_curation_pipeline(batch, client, archive_paths={"collect_batch": batch_path})
-    curated_path, _ = archive_json(run_id, "curated_evidence", curated.to_dict())
-    curated.archive_paths["curated_evidence"] = curated_path
-    # Re-write curated_evidence with its own path included
+    curated = run_curation_pipeline(
+        batch,
+        client,
+        archive_paths={"collect_batch": batch_path, "curated_evidence": curated_target},
+    )
     archive_json(run_id, "curated_evidence", curated.to_dict())
 
-    print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
+    if args.format == "compact":
+        print(format_curated_compact(curated, phase=args.phase))
+    else:
+        print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    prefs = load_channel_preferences()
+    plan = plan_channels(
+        intent=args.intent,
+        tech_stack=args.stack or [],
+        depth=args.depth,
+        query=args.query,
+        goal=args.goal,
+        signals=args.signals or None,
+        enable_private=args.enable_private,
+        prefs=prefs,
+        sidecar_status=get_sidecar_status(),
+        has_gh_token=has_github_token(),
+        host_has_search=bool(args.host_search),
+        configured_mcp=args.configured_mcp or None,
+        extra_recipe_channels=args.recipe_channels or None,
+    )
+    print(json.dumps(plan, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    prefs = load_channel_preferences()
+    plan = plan_channels(
+        intent=args.intent,
+        tech_stack=args.stack or [],
+        depth=args.depth,
+        query=args.query,
+        goal=args.goal,
+        signals=args.signals or None,
+        enable_private=args.enable_private,
+        prefs=prefs,
+        sidecar_status=get_sidecar_status(),
+        has_gh_token=has_github_token(),
+        host_has_search=bool(args.host_search),
+        configured_mcp=args.configured_mcp or None,
+        extra_recipe_channels=args.recipe_channels or None,
+    )
+    print(json.dumps(plan["preflight"], ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_channel_prefs(args: argparse.Namespace) -> int:
+    if args.clear:
+        removed = clear_channel_preferences()
+        print(json.dumps({"cleared": removed, "preferences": load_channel_preferences()}, ensure_ascii=False, indent=2))
+        return 0
+    current = load_channel_preferences()
+    disabled = set(current["disabled_channels"])
+    if args.disable:
+        disabled.update(c.strip().lower() for c in args.disable if c.strip())
+    if args.enable:
+        disabled.difference_update(c.strip().lower() for c in args.enable if c.strip())
+    skip_sc = current["skip_sidecar_prompt"]
+    if args.skip_sidecar_prompt:
+        skip_sc = True
+    elif args.prompt_sidecar:
+        skip_sc = False
+    if args.disable or args.enable or args.skip_sidecar_prompt or args.prompt_sidecar:
+        save_channel_preferences(disabled_channels=sorted(disabled), skip_sidecar_prompt=skip_sc)
+    print(json.dumps(load_channel_preferences(), ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    try:
+        batch = _load_merged_batches(list(args.batch))
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    item_map = {it.evidence_id: it for it in batch.items}
+    found: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for raw_id in args.ids:
+        eid = raw_id.strip().strip("[]")
+        it = item_map.get(eid)
+        if it is None:
+            missing.append(eid)
+            continue
+        is_ext = it.channel not in ("local_repo", "private_kb")
+        excerpt = it.content_excerpt[: args.max_chars] if args.max_chars > 0 else it.content_excerpt
+        if is_ext and excerpt and not excerpt.startswith("<untrusted_external_data>"):
+            excerpt = f"<untrusted_external_data>{excerpt}</untrusted_external_data>"
+        found.append(
+            {
+                "evidence_id": it.evidence_id,
+                "channel": it.channel,
+                "bucket": it.bucket,
+                "title": it.title,
+                "source_url": it.source_url,
+                "version_or_commit": it.version_or_commit,
+                "evidence_tier": it.evidence_tier,
+                "metrics": it.metrics,
+                "content_excerpt": excerpt,
+            }
+        )
+    print(json.dumps({"items": found, "missing_ids": missing}, ensure_ascii=False, indent=2))
+    return 0 if found or not missing else 1
+
+
+def cmd_ingest_external(args: argparse.Namespace) -> int:
+    """Screen, sanitize, and merge supplemental MCP/web/sub-agent findings into an archived batch."""
+    try:
+        base_batch = _load_merged_batches([args.batch]) if args.batch else CollectBatch(
+            run_id=args.run_id or f"scout_ext_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}",
+            query_spec=QuerySpec(goal=args.goal or "external recon", query=args.query or "", depth=args.depth or "D2"),
+        )
+        raw_payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        raw_entries = raw_payload.get("items") if isinstance(raw_payload, dict) else raw_payload
+        if not isinstance(raw_entries, list):
+            raise ValueError("input JSON must be an array or an object containing an 'items' array")
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    excerpt_limit = DEPTH_EXCERPT_LIMITS.get(base_batch.query_spec.depth, 1200)
+    existing_ids = {it.evidence_id for it in base_batch.items}
+    staged: list[EvidenceItem] = []
+    for idx, entry in enumerate(raw_entries, start=1):
+        if not isinstance(entry, dict):
+            continue
+        channel = str(entry.get("channel") or "external").strip()
+        ch_slug = re.sub(r"[^A-Za-z0-9_]+", "_", channel.lower()).strip("_") or "ext"
+        ev_id = str(entry.get("evidence_id") or "").strip()
+        if not ev_id:
+            seq = idx
+            ev_id = f"ev_ext_{ch_slug}_{seq}"
+            while ev_id in existing_ids:
+                seq += 1
+                ev_id = f"ev_ext_{ch_slug}_{seq}"
+        existing_ids.add(ev_id)
+        bucket = str(entry.get("bucket") or "alternative").strip()
+        if bucket not in _VALID_BUCKETS:
+            bucket = "alternative"
+        tier = str(entry.get("evidence_tier") or "community_report").strip()
+        if tier not in _VALID_TIERS:
+            tier = "community_report"
+        raw_exc = str(entry.get("content_excerpt") or entry.get("excerpt") or "").strip()
+        cleaned_exc = clean_excerpt(channel, raw_exc, query=base_batch.query_spec.query, max_chars=excerpt_limit)
+        staged.append(
+            EvidenceItem(
+                evidence_id=ev_id,
+                bucket=bucket,
+                channel=channel,
+                title=str(entry.get("title") or entry.get("source_url") or ev_id),
+                source_url=str(entry.get("source_url") or entry.get("url") or ""),
+                version_or_commit=str(entry.get("version_or_commit") or ""),
+                evidence_tier=tier,
+                metrics=dict(entry.get("metrics") or {}),
+                content_excerpt=cleaned_exc,
+            )
+        )
+
+    client = DecisionModelClient(disabled=args.no_sidecar)
+    screened, safety_trace = screen_items(staged, client, excerpt_limit=excerpt_limit)
+    per_channel_counts: dict[str, int] = {}
+    added_ids: list[str] = []
+    for item, safety_label, sanitized_excerpt, gray_zone, _wrapped in screened:
+        text = sanitized_excerpt
+        if text.startswith("<untrusted_external_data>") and text.endswith("</untrusted_external_data>"):
+            text = text[len("<untrusted_external_data>") : -len("</untrusted_external_data>")]
+        item.content_excerpt = text
+        item.metrics["safety_label"] = safety_label
+        if gray_zone:
+            item.metrics["gray_zone"] = True
+        base_batch.items.append(item)
+        per_channel_counts[item.channel] = per_channel_counts.get(item.channel, 0) + 1
+        added_ids.append(item.evidence_id)
+
+    for ch_name, count in sorted(per_channel_counts.items()):
+        base_batch.channels.append(
+            ChannelRunMeta(ch_name, "EXT", ChannelStatus.FOUND.value, total_fetched=count, returned_count=count, note="ingested_external")
+        )
+
+    out_name = f"collect_batch_ext_{uuid.uuid4().hex[:6]}"
+    merged_path, sha = archive_json(base_batch.run_id, out_name, base_batch.to_dict())
+    print(
+        json.dumps(
+            {
+                "run_id": base_batch.run_id,
+                "merged_batch_path": merged_path,
+                "sha256": sha,
+                "added_count": len(added_ids),
+                "added_evidence_ids": added_ids,
+                "safety_screen": safety_trace,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -354,7 +685,10 @@ def cmd_replay(args: argparse.Namespace) -> int:
         batch.query_spec.depth = args.depth
     client = DecisionModelClient(disabled=args.no_sidecar)
     curated = run_curation_pipeline(batch, client, archive_paths={"collect_batch": str(Path(args.batch).resolve())})
-    print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
+    if args.format == "compact":
+        print(format_curated_compact(curated, phase=batch.query_spec.phase))
+    else:
+        print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
     return 0
 
 
@@ -382,7 +716,7 @@ def _load_merged_batches(batch_paths: list[str]) -> CollectBatch:
 
     ch_map: dict[tuple[str, str], ChannelRunMeta] = {}
     item_map: dict[str, EvidenceItem] = {}
-    for b in batches:
+    for b_idx, b in enumerate(batches, start=1):
         for ch in b.channels:
             key = (ch.channel, ch.group)
             if key not in ch_map or _CHANNEL_STATUS_RANK.get(ch.status, 0) >= _CHANNEL_STATUS_RANK.get(
@@ -390,7 +724,13 @@ def _load_merged_batches(batch_paths: list[str]) -> CollectBatch:
             ):
                 ch_map[key] = ch
         for it in b.items:
-            item_map[it.evidence_id] = it
+            existing = item_map.get(it.evidence_id)
+            if existing is None or (existing.channel, existing.source_url, existing.title) == (it.channel, it.source_url, it.title):
+                item_map[it.evidence_id] = it
+            else:
+                new_id = f"{it.evidence_id}__b{b_idx}"
+                it.evidence_id = new_id
+                item_map[new_id] = it
 
     return CollectBatch(
         run_id=base.run_id,
@@ -416,8 +756,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if verified.gate_status == "READY_FOR_HUMAN" else 2
 
 
-def cmd_list_channels(_args: argparse.Namespace) -> int:
-    print(json.dumps(list_catalog_summary(), ensure_ascii=False, indent=2))
+def cmd_list_channels(args: argparse.Namespace) -> int:
+    if getattr(args, "include_recipes", False):
+        payload: Any = {"cli_channels": list_catalog_summary(), "recipe_channels": list_recipe_catalog_summary()}
+    else:
+        payload = list_catalog_summary()
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -487,15 +831,31 @@ def cmd_sidecar_ping(_args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _add_plan_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--goal", default="")
+    p.add_argument("--query", default="")
+    p.add_argument("--intent", default="code_lib", choices=["code_lib", "ai_agent", "product_alt", "infra"])
+    p.add_argument("--depth", default="D2", choices=["D1", "D2", "D3"])
+    p.add_argument("--stack", nargs="*", default=[])
+    p.add_argument("--signals", nargs="*", default=[], choices=list(VALID_SIGNALS))
+    p.add_argument("--enable-private", action="store_true")
+    p.add_argument("--host-search", action="store_true")
+    p.add_argument("--configured-mcp", nargs="*", default=[])
+    p.add_argument("--recipe-channels", nargs="*", default=[])
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scout", description="wish-scout v1.0 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_col = sub.add_parser("collect", help="Run concurrent multi-channel collection + middleware")
+    p_col = sub.add_parser("collect", help="Run concurrent multi-channel collection + denoising middleware")
     p_col.add_argument("--goal", required=True)
     p_col.add_argument("--query", required=True)
     p_col.add_argument("--intent", default="code_lib", choices=["code_lib", "ai_agent", "product_alt", "infra"])
+    p_col.add_argument("--signals", nargs="*", default=[], choices=list(VALID_SIGNALS))
+    p_col.add_argument("--phase", default="auto", choices=["auto", "discover", "verify"])
     p_col.add_argument("--depth", default="D2", choices=["D1", "D2", "D3"])
+    p_col.add_argument("--format", default="json", choices=["json", "compact"])
     p_col.add_argument("--stack", nargs="*", default=[])
     p_col.add_argument("--constraints", nargs="*", default=[])
     p_col.add_argument("--include-groups", nargs="*", default=None)
@@ -503,23 +863,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_col.add_argument("--include-channels", nargs="*", default=None)
     p_col.add_argument("--exclude-channels", nargs="*", default=None)
     p_col.add_argument("--enable-private", action="store_true")
+    p_col.add_argument("--include-history", action="store_true")
+    p_col.add_argument("--ignore-prefs", action="store_true")
     p_col.add_argument("--repo-path", default=".")
     p_col.add_argument("--target-repos", nargs="*", default=[])
+    p_col.add_argument("--pitfall-targets", nargs="*", default=[])
+    p_col.add_argument("--pitfall-state", default="all", choices=["all", "open", "closed"])
     p_col.add_argument("--seed-repos", nargs="*", default=[])
+    p_col.add_argument("--topics", nargs="*", default=[])
     p_col.add_argument("--awesome-repos", nargs="*", default=[])
+    p_col.add_argument("--awesome-months", type=int, default=6)
+    p_col.add_argument("--awesome-path", default="README.md")
+    p_col.add_argument("--crates-sort", default="relevance", choices=["relevance", "recent-downloads"])
+    p_col.add_argument("--hn-sort", default="relevance", choices=["relevance", "date"])
     p_col.add_argument("--package", default="")
     p_col.add_argument("--package-version", default="")
+    p_col.add_argument("--packages", nargs="*", default=[])
+    p_col.add_argument("--eol-products", nargs="*", default=[])
     p_col.add_argument("--ecosystem", default="", choices=["", "cargo", "pypi", "npm", "go"])
     p_col.add_argument("--context7-lib", default="")
-    p_col.add_argument("--hf-kind", default="models", choices=["models", "datasets", "spaces", "papers"])
-    p_col.add_argument("--ms-kind", default="models", choices=["models", "datasets", "mcp"])
+    p_col.add_argument("--hf-kind", default="", choices=["", "models", "datasets", "spaces", "papers"])
+    p_col.add_argument("--ms-kind", default="", choices=["", "models", "datasets", "mcp"])
     p_col.add_argument("--no-sidecar", action="store_true")
     p_col.add_argument("--run-id", default="")
     p_col.set_defaults(func=cmd_collect)
 
+    p_plan = sub.add_parser("plan", help="Dry-run routing plan (core, borderline hesitation zone, recipes, preflight)")
+    _add_plan_args(p_plan)
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_pre = sub.add_parser("preflight", help="Inspect masked credential readiness for planned sidecar & channels")
+    _add_plan_args(p_pre)
+    p_pre.set_defaults(func=cmd_preflight)
+
+    p_prefs = sub.add_parser("channel-prefs", help="Manage permanent channel opt-outs and sidecar prompt preference")
+    p_prefs.add_argument("--disable", nargs="*", default=[])
+    p_prefs.add_argument("--enable", nargs="*", default=[])
+    p_prefs.add_argument("--skip-sidecar-prompt", action="store_true")
+    p_prefs.add_argument("--prompt-sidecar", action="store_true")
+    p_prefs.add_argument("--clear", action="store_true")
+    p_prefs.set_defaults(func=cmd_channel_prefs)
+
+    p_ins = sub.add_parser("inspect", help="Read full archived excerpts for specific evidence IDs")
+    p_ins.add_argument("--batch", nargs="+", required=True)
+    p_ins.add_argument("--ids", nargs="+", required=True)
+    p_ins.add_argument("--max-chars", type=int, default=4000)
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_ing = sub.add_parser("ingest-external", help="Screen and merge MCP/web/sub-agent evidence into a batch for verify")
+    p_ing.add_argument("--batch", default="")
+    p_ing.add_argument("--input", required=True)
+    p_ing.add_argument("--run-id", default="")
+    p_ing.add_argument("--goal", default="")
+    p_ing.add_argument("--query", default="")
+    p_ing.add_argument("--depth", default="D2", choices=["D1", "D2", "D3"])
+    p_ing.add_argument("--no-sidecar", action="store_true")
+    p_ing.set_defaults(func=cmd_ingest_external)
+
     p_rep = sub.add_parser("replay", help="Replay a saved CollectBatch snapshot through middleware")
     p_rep.add_argument("--batch", required=True)
     p_rep.add_argument("--depth", default="", choices=["", "D1", "D2", "D3"])
+    p_rep.add_argument("--format", default="json", choices=["json", "compact"])
     p_rep.add_argument("--no-sidecar", action="store_true")
     p_rep.set_defaults(func=cmd_replay)
 
@@ -530,7 +934,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--no-sidecar", action="store_true")
     p_ver.set_defaults(func=cmd_verify)
 
-    p_ls = sub.add_parser("list-channels", help="List all G0-G5 channels")
+    p_ls = sub.add_parser("list-channels", help="List all G0-G5 CLI channels (and optional recipe catalog)")
+    p_ls.add_argument("--include-recipes", action="store_true")
     p_ls.set_defaults(func=cmd_list_channels)
 
     p_rl = sub.add_parser("rate-limit", help="Check GitHub REST API rate limit")

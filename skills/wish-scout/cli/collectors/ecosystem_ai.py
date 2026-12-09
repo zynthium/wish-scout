@@ -3,15 +3,23 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import os
 import re
 import time
 import urllib.parse
 from typing import Any
 
 from cli.collectors.base import http_get_json, http_put_json
+from cli.middleware.text_utils import clean_hf_tags, tokenize_set
 from cli.schemas import ChannelRunMeta, ChannelStatus, EvidenceItem
 from cli.storage.cache import load_cached_json, save_cached_json
 from cli.storage.raw_archive import archive_json
+
+_HN_PITFALL_HINT_RE = re.compile(
+    r"\b(?:OR|alternative|alternatives|issue|issues|problem|problems|bug|bugs|slow|switched|replaced|regret|limitation|limitations|migration|migrated|deprecated|wontfix)\b",
+    re.IGNORECASE,
+)
+_HN_PITFALL_SUFFIX = " (issue OR bug OR slow OR limitation OR switched OR alternative OR regret)"
 
 
 def _clean_html(raw: str) -> str:
@@ -37,8 +45,12 @@ def collect_hn(
     min_points: int = 15,
     hits: int = 8,
     excerpt_limit: int = 1200,
+    sort: str = "relevance",
+    target_label: str = "",
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     epoch = _months_ago_epoch(months)
+    endpoint = "search_by_date" if sort == "date" else "search"
+    search_q = query.strip()
     if mode == "show":
         channel, group, bucket, tags = "hn-show", "G2", "alternative", "show_hn"
         nf = f"created_at_i>{epoch},points>{min_points}"
@@ -47,9 +59,11 @@ def collect_hn(
         channel, group, bucket, tags = "hn-pitfalls", "G4", "pitfalls", "comment"
         nf = f"created_at_i>{epoch}"
         extra = "&attributesToSnippet=comment_text:45&snippetEllipsisText=%E2%80%A6"
+        if search_q and not _HN_PITFALL_HINT_RE.search(search_q):
+            search_q = f"{search_q}{_HN_PITFALL_SUFFIX}"
 
     url = (
-        f"https://hn.algolia.com/api/v1/search?query={urllib.parse.quote(query)}"
+        f"https://hn.algolia.com/api/v1/{endpoint}?query={urllib.parse.quote(search_q)}"
         f"&tags={tags}&numericFilters={urllib.parse.quote(nf)}&hitsPerPage={hits}{extra}"
     )
     data, status, _, note = http_get_json(url)
@@ -74,22 +88,29 @@ def collect_hn(
         else:
             snippet = ((h.get("_snippetResult") or {}).get("comment_text") or {}).get("value") or ""
             full_comment = _clean_html(h.get("comment_text") or "")
-            if full_comment and len(full_comment) <= excerpt_limit:
-                body = full_comment
+            no_quote = re.sub(r"\[quote\][\s\S]*?\[/quote\]", " ", full_comment, flags=re.IGNORECASE)
+            no_quote = re.sub(r"\s+", " ", no_quote).strip() or full_comment
+            if snippet and len(no_quote) > min(excerpt_limit, 420):
+                body = f"{_clean_html(snippet)} [snippet; open source]"
+            elif no_quote:
+                body = no_quote
             elif snippet:
-                body = f"{_clean_html(snippet)} [truncated; open source]"
+                body = f"{_clean_html(snippet)} [snippet; open source]"
             else:
-                body = full_comment or _clean_html(h.get("title") or "")
+                body = _clean_html(h.get("title") or "")
 
+        tgt_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", target_label).strip("_") if target_label else ""
+        id_base = f"ev_{channel.replace('-', '_')}_{tgt_slug}" if tgt_slug else f"ev_{channel.replace('-', '_')}"
         items.append(
             EvidenceItem(
-                evidence_id=f"ev_{channel.replace('-', '_')}_{len(items) + 1}",
+                evidence_id=f"{id_base}_{len(items) + 1}",
                 bucket=bucket,
                 channel=channel,
                 title=h.get("title") or h.get("story_title") or f"HN {oid}",
                 source_url=h.get("url") or f"https://news.ycombinator.com/item?id={oid}",
                 evidence_tier="community_report",
                 metrics={
+                    "target": target_label or query,
                     "author": h.get("author", ""),
                     "points": h.get("points"),
                     "story_id": h.get("story_id"),
@@ -102,32 +123,118 @@ def collect_hn(
     return ChannelRunMeta(channel, group, ChannelStatus.FOUND.value, total_fetched=int(data.get("nbHits") or len(items)), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha), items
 
 
-def collect_lobsters(run_id: str, tag: str, limit: int = 8, excerpt_limit: int = 1200) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
+def collect_lobsters(
+    run_id: str,
+    tag: str,
+    query: str = "",
+    limit: int = 8,
+    excerpt_limit: int = 1200,
+) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     channel = "lobsters"
     slug = tag.strip().lower().split()[0] if tag.strip() else "programming"
     url = f"https://lobste.rs/t/{urllib.parse.quote(slug)}.json"
     data, status, _, note = http_get_json(url)
     if status != ChannelStatus.FOUND or not isinstance(data, list):
-        return ChannelRunMeta(channel, "G4", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "expected story array"), []
+        return ChannelRunMeta(channel, "G2", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "expected story array"), []
 
-    raw_path, sha = archive_json(run_id, channel, data[:limit])
+    q_toks = tokenize_set(query, drop_stopwords=True) if query.strip() else set()
+    if q_toks:
+        scored = []
+        for s in data:
+            if not isinstance(s, dict):
+                continue
+            hay = f"{s.get('title', '')} {s.get('description_plain', '')} {' '.join(s.get('tags') or [])}"
+            hits = len(q_toks & tokenize_set(hay, drop_stopwords=True))
+            if hits > 0:
+                scored.append((hits, int(s.get("score") or 0), s))
+        scored.sort(key=lambda tup: (tup[0], tup[1]), reverse=True)
+        selected = [tup[2] for tup in scored[:limit]]
+    else:
+        selected = [s for s in data[:limit] if isinstance(s, dict)]
+
+    raw_path, sha = archive_json(run_id, channel, selected)
     if not data:
-        return ChannelRunMeta(channel, "G4", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
+        return ChannelRunMeta(channel, "G2", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
+    if not selected:
+        return ChannelRunMeta(channel, "G2", ChannelStatus.NONE_FOUND.value, total_fetched=len(data), raw_archive_path=raw_path, raw_sha256=sha, note=f"no query match in latest /t/{slug} feed"), []
 
     items = [
         EvidenceItem(
             evidence_id=f"ev_lobsters_{idx}",
-            bucket="pitfalls",
+            bucket="alternative",
             channel=channel,
             title=s.get("title", "unknown"),
             source_url=s.get("comments_url") or s.get("url") or "",
             evidence_tier="community_report",
-            metrics={"score": s.get("score"), "comment_count": s.get("comment_count")},
+            metrics={"tag": slug, "score": s.get("score"), "comment_count": s.get("comment_count")},
             content_excerpt=(s.get("description_plain") or s.get("title") or "")[:excerpt_limit],
         )
-        for idx, s in enumerate(data[:limit], start=1)
+        for idx, s in enumerate(selected, start=1)
     ]
-    return ChannelRunMeta(channel, "G4", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha), items
+    return ChannelRunMeta(channel, "G2", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha, note=f"tag={slug}"), items
+
+
+def collect_clawhub(
+    run_id: str,
+    query: str,
+    limit: int = 10,
+    excerpt_limit: int = 1200,
+) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
+    """Zero-key ClawHub Agent Skills directory search (nonSuspiciousOnly=true)."""
+    channel = "clawhub"
+    q_clean = query.strip()
+    if not q_clean:
+        return ChannelRunMeta(channel, "G3", ChannelStatus.CONFIRMED_ZERO.value, note="empty query"), []
+
+    url = f"https://clawhub.ai/api/v1/search?q={urllib.parse.quote(q_clean)}&limit={limit}&nonSuspiciousOnly=true"
+    data, status, _, note = http_get_json(url)
+    if status != ChannelStatus.FOUND or not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return ChannelRunMeta(channel, "G3", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "missing results array"), []
+
+    raw_path, sha = archive_json(run_id, channel, data)
+    results = data.get("results", [])
+    if not results:
+        return ChannelRunMeta(channel, "G3", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
+
+    seen: set[str] = set()
+    items: list[EvidenceItem] = []
+    for entry in results[:limit]:
+        if not isinstance(entry, dict):
+            continue
+        slug = str(entry.get("slug") or "")
+        install_ref = str((entry.get("install") or {}).get("reference") or slug or "unknown")
+        if install_ref in seen:
+            continue
+        seen.add(install_ref)
+        canonical = str(entry.get("canonicalUrl") or "")
+        src_url = canonical if canonical.startswith("http") else (f"https://clawhub.ai{canonical}" if canonical else "")
+        upd_raw = entry.get("updatedAt")
+        updated = ""
+        if isinstance(upd_raw, (int, float)) and upd_raw > 0:
+            ts = upd_raw / 1000.0 if upd_raw > 1e11 else float(upd_raw)
+            updated = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+        elif isinstance(upd_raw, str):
+            updated = upd_raw[:10]
+        summary = str(entry.get("summary") or entry.get("description") or "").strip()
+        items.append(
+            EvidenceItem(
+                evidence_id=f"ev_clawhub_{len(items) + 1}",
+                bucket="nextgen",
+                channel=channel,
+                title=str(entry.get("displayName") or slug or install_ref),
+                source_url=src_url,
+                version_or_commit=updated,
+                evidence_tier="source_metadata",
+                metrics={
+                    "install_ref": install_ref,
+                    "downloads": entry.get("downloads", 0),
+                    "score": entry.get("score"),
+                    "updated_at": updated,
+                },
+                content_excerpt=f"{summary} (install: {install_ref})"[:excerpt_limit] if summary else f"install: {install_ref}",
+            )
+        )
+    return ChannelRunMeta(channel, "G3", ChannelStatus.FOUND.value, total_fetched=len(results), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha, note="nonSuspiciousOnly=true (inspect skill source before install)"), items
 
 
 def collect_mcp_registry(run_id: str, query: str, limit: int = 8, excerpt_limit: int = 1200) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
@@ -198,23 +305,24 @@ def collect_hf(
     limit: int = 8,
     excerpt_limit: int = 1200,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
-    channel = "hf"
     kind_norm = (kind or "models").strip().lower()
     if kind_norm not in ("models", "datasets", "spaces", "papers"):
-        return ChannelRunMeta(channel, "G3", ChannelStatus.UNAVAILABLE.value, note=f"unsupported hf kind: {kind}"), []
+        return ChannelRunMeta("hf", "G3", ChannelStatus.UNAVAILABLE.value, note=f"unsupported hf kind: {kind}"), []
+    channel = f"hf-{kind_norm}"
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    req_headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else None
 
     if kind_norm == "papers":
         date_mode = bool(re.match(r"^\d{4}-\d{2}-\d{2}$", query.strip()))
         url = (
             f"https://huggingface.co/api/daily_papers?date={query.strip()}&limit={limit}"
             if date_mode
-            else "https://huggingface.co/api/daily_papers?limit=30"
+            else f"https://huggingface.co/api/papers/search?q={urllib.parse.quote(query.strip())}&limit={limit}"
         )
-        data, status, _, note = http_get_json(url)
+        data, status, _, note = http_get_json(url, headers=req_headers)
         if status != ChannelStatus.FOUND or not isinstance(data, list):
             return ChannelRunMeta(channel, "G3", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "expected papers array"), []
-        raw_path, sha = archive_json(run_id, f"hf-{kind_norm}", data)
-        kw = "" if date_mode else query.strip().lower()
+        raw_path, sha = archive_json(run_id, channel, data)
         seen_ids: set[str] = set()
         items: list[EvidenceItem] = []
         for entry in data:
@@ -224,30 +332,33 @@ def collect_hf(
             pid = str(paper.get("id") or entry.get("id") or "")
             title = str(entry.get("title") or paper.get("title") or "")
             summary = str(paper.get("summary") or entry.get("summary") or "")
-            if kw and kw not in f"{title} {summary}".lower():
-                continue
             if pid and pid in seen_ids:
                 continue
             if pid:
                 seen_ids.add(pid)
             items.append(
                 EvidenceItem(
-                    evidence_id=f"ev_hf_paper_{len(items) + 1}",
+                    evidence_id=f"ev_hf_papers_{len(items) + 1}",
                     bucket="academic",
                     channel=channel,
                     title=title or pid,
                     source_url=f"https://huggingface.co/papers/{pid}" if pid else "",
-                    version_or_commit=str(entry.get("publishedAt") or "")[:10],
-                    evidence_tier="official_doc",
-                    metrics={"upvotes": paper.get("upvotes", 0), "github_repo": paper.get("githubRepo", "")},
-                    content_excerpt=summary[:excerpt_limit],
+                    version_or_commit=str(entry.get("publishedAt") or paper.get("publishedAt") or "")[:10],
+                    evidence_tier="community_report",
+                    metrics={
+                        "upvotes": paper.get("upvotes", 0),
+                        "github_repo": paper.get("githubRepo", ""),
+                        "peer_reviewed": False,
+                    },
+                    content_excerpt=re.sub(r"\s+", " ", summary).strip()[:excerpt_limit],
                 )
             )
             if len(items) >= limit:
                 break
         if not items:
             return ChannelRunMeta(channel, "G3", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
-        return ChannelRunMeta(channel, "G3", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha), items
+        mode_note = "daily_papers" if date_mode else "papers_search"
+        return ChannelRunMeta(channel, "G3", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha, note=mode_note), items
 
     sort_col = "likes" if kind_norm == "spaces" else "downloads"
     expand = "&expand%5B%5D=lastModified&expand%5B%5D=likes&expand%5B%5D=tags"
@@ -259,7 +370,7 @@ def collect_hf(
         expand += "&expand%5B%5D=sdk"
 
     url = f"https://huggingface.co/api/{kind_norm}?search={urllib.parse.quote(query)}&sort={sort_col}&direction=-1&limit={limit}{expand}"
-    data, status, _, note = http_get_json(url)
+    data, status, _, note = http_get_json(url, headers=req_headers)
     if status != ChannelStatus.FOUND or not isinstance(data, list):
         return ChannelRunMeta(channel, "G3", status.value if status != ChannelStatus.FOUND else ChannelStatus.UNAVAILABLE.value, note=note or "expected array"), []
 
@@ -282,9 +393,10 @@ def collect_hf(
         if mid in seen:
             continue
         seen.add(mid)
+        filtered_tags = clean_hf_tags(m.get("tags") or [], limit=8)
         items.append(
             EvidenceItem(
-                evidence_id=f"ev_hf_{len(items) + 1}",
+                evidence_id=f"ev_hf_{kind_norm}_{len(items) + 1}",
                 bucket="nextgen",
                 channel=channel,
                 title=mid,
@@ -297,7 +409,11 @@ def collect_hf(
                     "likes": m.get("likes"),
                     "pipeline_tag": m.get("pipeline_tag") or m.get("sdk"),
                 },
-                content_excerpt=f"tags: {', '.join((m.get('tags') or [])[:10])}"[:excerpt_limit],
+                content_excerpt=(
+                    f"{m.get('pipeline_tag') or m.get('sdk') or kind_norm} | tags: {', '.join(filtered_tags)}"
+                    if filtered_tags
+                    else str(m.get("pipeline_tag") or m.get("sdk") or kind_norm)
+                )[:excerpt_limit],
             )
         )
     return ChannelRunMeta(channel, "G3", ChannelStatus.FOUND.value, total_fetched=len(data), returned_count=len(items), raw_archive_path=raw_path, raw_sha256=sha), items
@@ -310,10 +426,10 @@ def collect_modelscope(
     limit: int = 8,
     excerpt_limit: int = 1200,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
-    channel = "modelscope"
     kind_norm = (kind or "models").strip().lower()
     if kind_norm not in ("models", "datasets", "mcp"):
-        return ChannelRunMeta(channel, "G3", ChannelStatus.UNAVAILABLE.value, note=f"unsupported modelscope kind: {kind}"), []
+        return ChannelRunMeta("modelscope", "G3", ChannelStatus.UNAVAILABLE.value, note=f"unsupported modelscope kind: {kind}"), []
+    channel = f"modelscope-{kind_norm}"
 
     enc_q = urllib.parse.quote(query)
     if kind_norm == "models":
@@ -373,7 +489,7 @@ def collect_modelscope(
 
         items.append(
             EvidenceItem(
-                evidence_id=f"ev_ms_{len(items) + 1}",
+                evidence_id=f"ev_ms_{kind_norm}_{len(items) + 1}",
                 bucket="nextgen",
                 channel=channel,
                 title=str(title),

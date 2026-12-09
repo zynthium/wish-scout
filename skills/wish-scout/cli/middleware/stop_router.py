@@ -70,14 +70,26 @@ def decide_stop_or_dig(
             "note": "Strong local source-code match found; eligible for early exit.",
         }
 
-    top_candidates = [
-        i.evidence_id
+    top_items = [
+        i
         for b in ("evergreen", "nextgen", "alternative")
         for i in curated_buckets.get(b, [])[:2]
     ]
+    top_candidates = [i.evidence_id for i in top_items]
+    has_gh_candidates = any("github.com/" in (i.source_url or "").lower() for i in top_items)
+    pitfall_items = curated_buckets.get("pitfalls", [])
+    has_targeted_pitfalls = any(i.channel == "gh-pitfalls" for i in pitfall_items)
+
     gaps = []
-    if top_candidates and not curated_buckets.get("pitfalls"):
-        gaps.append(NamedGap("pitfalls", top_candidates[:3], "Shortlisted candidates lack Issue/community pitfall evidence"))
+    if top_candidates and (not pitfall_items or (has_gh_candidates and not has_targeted_pitfalls)):
+        reason = (
+            "Only generic community comments found; shortlisted GitHub repos lack targeted gh-pitfalls evidence"
+            if pitfall_items
+            else "Shortlisted candidates lack Issue/community pitfall evidence"
+        )
+        gaps.append(NamedGap("pitfalls", top_candidates[:3], reason))
+    elif top_candidates and not curated_buckets.get("health"):
+        gaps.append(NamedGap("supply_chain", top_candidates[:3], "Shortlisted candidates lack 4D health/deps/Scorecard evidence"))
     if spec.depth == DepthLevel.D3.value and top_candidates:
         has_source = any(
             i.evidence_tier in ("source_code", "runtime_test")

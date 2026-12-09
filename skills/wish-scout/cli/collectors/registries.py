@@ -32,6 +32,25 @@ ECO_MAP = {
 }
 
 
+def parse_package_spec(raw: str, default_eco: str = "", default_version: str = "") -> tuple[str, str, str]:
+    """Parse '[eco:]pkg[@version]' (supporting scoped npm names like '@scope/pkg@1.2.3')."""
+    text = (raw or "").strip()
+    eco = default_eco.strip().lower()
+    if ":" in text and not text.startswith("@"):
+        maybe_eco, rest = text.split(":", 1)
+        if maybe_eco.strip().lower() in ECO_MAP and rest.strip():
+            eco = maybe_eco.strip().lower()
+            text = rest.strip()
+    version = default_version.strip()
+    at_idx = text.rfind("@")
+    if at_idx > 0:
+        pkg = text[:at_idx].strip()
+        version = text[at_idx + 1 :].strip() or version
+    else:
+        pkg = text
+    return eco, pkg, version
+
+
 def _normalize_repo_url(url: str) -> str:
     if not url:
         return ""
@@ -266,7 +285,7 @@ def collect_deps_and_osv(
     parts.append("transitive_tree=excluded")
 
     item = EvidenceItem(
-        evidence_id=f"ev_deps_{re.sub(r'[^A-Za-z0-9._-]+', '_', package)}",
+        evidence_id=f"ev_deps_{deps_eco}_{re.sub(r'[^A-Za-z0-9._-]+', '_', package)}",
         bucket="health",
         channel=channel,
         title=f"deps+OSV: {deps_eco}:{package}@{resolved_ver or 'unpinned'}",

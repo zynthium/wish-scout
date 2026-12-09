@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from cli.middleware.decision_client import DecisionModelClient
+from cli.middleware.text_utils import tokenize_set as _shared_tokenize_set
 from cli.schemas import (
     ClaimLabel,
     ClaimVerification,
@@ -68,7 +69,7 @@ STOP_AND_NEG_TOKENS = {
 
 
 def _tokenize(text: str) -> set[str]:
-    return {t.lower() for t in re.findall(r"[A-Za-z0-9_+-]{2,}|[\u4e00-\u9fff]{2,}", text)}
+    return _shared_tokenize_set(text, drop_stopwords=False)
 
 
 def _content_tokens(text: str) -> set[str]:
@@ -208,6 +209,41 @@ def verify_decision_card(
             blocked.append(claim.claim_id)
         elif label == ClaimLabel.UNMENTIONED.value or gray:
             downgraded.append(claim.claim_id)
+
+    # Cross-check hard_constraint_matrix evidence references (and D3 strict tier for PASS entries)
+    for idx, row in enumerate(draft.hard_constraint_matrix or [], start=1):
+        if not isinstance(row, dict):
+            continue
+        hc_id = f"hc_{idx}"
+        ev_id = str(row.get("evidence_id") or "").strip().strip("[]")
+        status_val = str(row.get("status") or "").strip().upper()
+        if not ev_id or ev_id.lower() in ("n/a", "none", "-", "unverified"):
+            continue
+        ev = evidence_map.get(ev_id)
+        if ev is None:
+            verifications.append(
+                ClaimVerification(
+                    hc_id,
+                    ClaimLabel.UNMENTIONED.value,
+                    0.95,
+                    False,
+                    "",
+                    f"Missing evidence_id referenced by hard_constraint_matrix[{idx - 1}]: {ev_id}",
+                )
+            )
+            blocked.append(hc_id)
+        elif strict_source_tier and status_val == "PASS" and ev.evidence_tier not in SOURCE_TIERS:
+            verifications.append(
+                ClaimVerification(
+                    hc_id,
+                    ClaimLabel.SUPPORTED.value,
+                    0.65,
+                    True,
+                    ev.evidence_tier,
+                    f"[D3 strict mode: hard_constraint_matrix[{idx - 1}] marked PASS using {ev.evidence_tier}; requires source_code/runtime_test]",
+                )
+            )
+            downgraded.append(hc_id)
 
     gate_status = "NEEDS_REVISION" if blocked else "READY_FOR_HUMAN"
     return VerifiedDecisionCard(

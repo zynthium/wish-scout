@@ -1,0 +1,84 @@
+# wish-scout v1.0 Orthogonal Channel Groups (G0-G5) & Depth Profiles (D1/D2/D3)
+version: "1.0.0"
+
+defaults:
+  depth: "D2"
+  timeout_seconds: 8.0
+  gray_zone_low: 0.45
+  gray_zone_high: 0.75
+  bucket_quotas:
+    local: 4
+    evergreen: 4
+    nextgen: 4
+    alternative: 3
+    pitfalls: 4
+    academic: 3
+
+depth_profiles:
+  D1:
+    label: "极速摸底（仅简介/README）"
+    excerpt_max_chars: 600
+    allow_g4_pitfalls_and_supply_chain: false
+    allow_second_round_dig: false
+    strict_source_tier: false
+  D2:
+    label: "标准选型（README + 4D体检 + 排雷 + OSV/Scorecard）"
+    excerpt_max_chars: 1200
+    allow_g4_pitfalls_and_supply_chain: true
+    allow_second_round_dig: true
+    strict_source_tier: false
+  D3:
+    label: "源码级深挖（直读 manifest/核心源码证据）"
+    excerpt_max_chars: 2000
+    allow_g4_pitfalls_and_supply_chain: true
+    allow_second_round_dig: true
+    strict_source_tier: true
+
+groups:
+  G0:
+    name: "本地与私有资产"
+    channels:
+      - { id: "local_repo", privacy: "local", default: true }
+      - { id: "private_kb", privacy: "private", default: false }
+  G1:
+    name: "开源代码与包生态"
+    channels:
+      - { id: "gh-evergreen", privacy: "public", default: true }
+      - { id: "gh-nextgen", privacy: "public", default: true }
+      - { id: "gh-topics", privacy: "public", default: true }
+      - { id: "awesome-list", privacy: "public", opt_in: true }
+      - { id: "npm", privacy: "public", stacks: ["js", "ts", "node", "javascript", "typescript"] }
+      - { id: "crates", privacy: "public", stacks: ["rust", "cargo"] }
+      - { id: "ecosystems", privacy: "public", default: true }
+  G2:
+    name: "产品平替与行业趋势"
+    channels:
+      - { id: "selfhst", privacy: "public", default: true }
+      - { id: "hn-show", privacy: "public", default: true }
+  G3:
+    name: "AI / Agent 专属生态"
+    channels:
+      - { id: "mcp-registry", privacy: "public", default: true }
+      - { id: "hf", privacy: "public", default: true }
+      - { id: "modelscope", privacy: "public", default: true }
+  G4:
+    name: "社区排雷与供应链体检"
+    channels:
+      - { id: "gh-pitfalls", privacy: "public", deep_only: true }
+      - { id: "hn-pitfalls", privacy: "public", deep_only: true }
+      - { id: "lobsters", privacy: "public", deep_only: true, opt_in: true }
+      - { id: "gh-inspect", privacy: "public", deep_only: true }
+      - { id: "deps", privacy: "public", deep_only: true }
+      - { id: "scorecard", privacy: "public", deep_only: true }
+      - { id: "eol", privacy: "public", deep_only: true }
+  G5:
+    name: "文档源码与学术标准"
+    channels:
+      - { id: "arxiv", privacy: "public", default: true }
+      - { id: "context7", privacy: "public", default: true }
+
+intent_default_groups:
+  code_lib: ["G0", "G1", "G4"]
+  ai_agent: ["G0", "G1", "G3", "G4"]
+  product_alt: ["G0", "G1", "G2", "G4"]
+  infra: ["G0", "G1", "G2", "G4", "G5"]

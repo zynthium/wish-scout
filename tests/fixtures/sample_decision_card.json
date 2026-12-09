@@ -1,0 +1,32 @@
+{
+  "run_id": "fixture_rust_fts_002",
+  "verdict": "ADOPT",
+  "recommended_target": "quickwit-oss/tantivy",
+  "hard_constraint_matrix": [
+    {"constraint": "MIT", "status": "PASS", "evidence_id": "ev_evergreen_1"},
+    {"constraint": "支持中文分词", "status": "PASS", "evidence_id": "ev_evergreen_1"}
+  ],
+  "claims": [
+    {
+      "claim_id": "c_supported",
+      "text": "Tantivy is an embedded Rust full-text search engine library with MIT license and custom Chinese tokenizers like tantivy-jieba",
+      "evidence_id": "ev_evergreen_1",
+      "evidence_tier": "official_doc",
+      "locator": "README.md"
+    },
+    {
+      "claim_id": "c_contradicted",
+      "text": "Meilisearch runs in embedded library mode without an external server process",
+      "evidence_id": "ev_evergreen_2",
+      "evidence_tier": "official_doc",
+      "locator": "README.md"
+    }
+  ],
+  "cost_and_exit": {
+    "adoption_cost": "低（直接引入 tantivy + tantivy-jieba）",
+    "maintenance_risk": "低（社区活跃）",
+    "exit_condition": "抽象 SearchIndex trait，可切换至轻量替代或自研"
+  },
+  "cheapest_falsification_test": "用 5 万条中文文档测试增量写入延迟与内存峰值",
+  "single_next_step": "等待人工确认后，新建独立 benchmark 验证中文分词召回与内存占用"
+}

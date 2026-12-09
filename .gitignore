@@ -1,0 +1,22 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local scouting runs & secrets
+.scout/
+.env
+.env.local
+*.log
+*.tmp
+
+# Python validation / evaluation cache
+__pycache__/
+*.pyc
+
+# Local assistant / indexing caches
+.archify/
+.serena/

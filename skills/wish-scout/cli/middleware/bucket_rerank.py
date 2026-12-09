@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from typing import Any
 
+from cli.config import is_loopback_host
 from cli.middleware.decision_client import DecisionModelClient
 from cli.schemas import CuratedItem, EvidenceItem, QuerySpec
 
@@ -12,9 +14,21 @@ DEFAULT_BUCKET_QUOTAS = {
     "evergreen": 4,
     "nextgen": 4,
     "alternative": 3,
-    "pitfalls": 4,
+    "health": 8,
+    "pitfalls": 6,
     "academic": 3,
 }
+
+
+def _strip_untrusted_wrapper(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = text
+    if cleaned.startswith("<untrusted_external_data>"):
+        cleaned = cleaned[len("<untrusted_external_data>") :]
+    if cleaned.endswith("</untrusted_external_data>"):
+        cleaned = cleaned[: -len("</untrusted_external_data>")]
+    return cleaned
 
 
 def _tokenize(text: str) -> set[str]:
@@ -43,14 +57,42 @@ def rerank_by_buckets(
 
     model_scores: dict[str, float] = {}
     used_model = False
-    if screened and client.enabled:
+    lex_by_id: dict[str, float] = {}
+    grouped_candidates: dict[str, list[tuple[float, EvidenceItem, str]]] = {}
+
+    sidecar_host = urllib.parse.urlsplit(client.config.api_base).hostname or ""
+    allow_private = is_loopback_host(sidecar_host)
+
+    for item, _safety_label, excerpt, _gray_zone, _wrapped in screened:
+        clean_excerpt = _strip_untrusted_wrapper(excerpt)
+        lex = _lexical_score(spec, item, clean_excerpt)
+        lex_by_id[item.evidence_id] = lex
+        if item.channel == "private_kb" and not allow_private:
+            continue
+        grouped_candidates.setdefault(item.bucket, []).append((lex, item, clean_excerpt))
+
+    sidecar_candidates: list[dict[str, Any]] = []
+    for bucket, cands in grouped_candidates.items():
+        cap = max(bucket_quotas.get(bucket, 4) * 2, 8)
+        if bucket == "pitfalls":
+            cands.sort(key=lambda t: (1 if t[1].channel == "gh-pitfalls" else 0, t[0]), reverse=True)
+        else:
+            cands.sort(key=lambda t: t[0], reverse=True)
+        for _lex, item, clean_excerpt in cands[:cap]:
+            sidecar_candidates.append(
+                {
+                    "id": item.evidence_id,
+                    "bucket": item.bucket,
+                    "title": item.title,
+                    "excerpt": clean_excerpt,
+                }
+            )
+
+    if sidecar_candidates and client.enabled:
         batch_payload = {
             "goal": spec.goal,
             "hard_constraints": spec.hard_constraints,
-            "items": [
-                {"id": item.evidence_id, "bucket": item.bucket, "title": item.title, "excerpt": excerpt}
-                for item, _, excerpt, _, _ in screened
-            ],
+            "items": sidecar_candidates,
         }
         resp = client.decide("rerank_batch", batch_payload)
         if isinstance(resp, dict) and isinstance(resp.get("scores"), list):
@@ -66,7 +108,7 @@ def rerank_by_buckets(
         if item.evidence_id in model_scores:
             score = model_scores[item.evidence_id]
         else:
-            score = _lexical_score(spec, item, excerpt)
+            score = lex_by_id.get(item.evidence_id, _lexical_score(spec, item, _strip_untrusted_wrapper(excerpt)))
 
         buckets.setdefault(item.bucket, []).append(
             CuratedItem(
@@ -88,13 +130,28 @@ def rerank_by_buckets(
 
     kept_count = 0
     for bucket, entries in buckets.items():
+        quota = bucket_quotas.get(bucket, 4)
         entries.sort(key=lambda x: x.rerank_score, reverse=True)
-        buckets[bucket] = entries[: bucket_quotas.get(bucket, 4)]
+        if bucket == "pitfalls" and len(entries) > quota:
+            gh_entries = [e for e in entries if e.channel == "gh-pitfalls"]
+            other_entries = [e for e in entries if e.channel != "gh-pitfalls"]
+            if gh_entries and other_entries:
+                reserved_gh = gh_entries[: min(4, len(gh_entries), quota)]
+                used_ids = {e.evidence_id for e in reserved_gh}
+                rest = [e for e in entries if e.evidence_id not in used_ids]
+                kept = reserved_gh + rest[: max(0, quota - len(reserved_gh))]
+                kept.sort(key=lambda x: x.rerank_score, reverse=True)
+                buckets[bucket] = kept
+            else:
+                buckets[bucket] = entries[:quota]
+        else:
+            buckets[bucket] = entries[:quota]
         kept_count += len(buckets[bucket])
 
     return buckets, {
         "mode": "decision_model" if used_model else "lexical_bucket_fallback",
         "input_count": len(screened),
+        "sidecar_candidate_count": len(sidecar_candidates),
         "kept_count": kept_count,
         "bucket_counts": {k: len(v) for k, v in buckets.items()},
     }

@@ -15,6 +15,7 @@ if str(CLI_ROOT) not in sys.path:
     sys.path.insert(0, str(CLI_ROOT))
 
 from cli.config import (  # noqa: E402
+    DEFAULT_SIDECAR_TIMEOUT,
     DEFAULT_TYPESAFE_API_BASE,
     DEFAULT_TYPESAFE_MODEL,
     clear_sidecar_config,
@@ -25,6 +26,7 @@ from cli.config import (  # noqa: E402
     validate_api_base,
 )
 from cli.routing import list_catalog_summary, resolve_channels  # noqa: E402
+from cli.scout import _normalize_eol_product, _normalize_lobsters_tag  # noqa: E402
 from cli.storage.cache import get_cache_dir, load_cached_json, save_cached_json  # noqa: E402
 from cli.storage.raw_archive import archive_json, get_raw_base_dir  # noqa: E402
 
@@ -219,6 +221,21 @@ class RoutingAndConfigTests(unittest.TestCase):
                 self.assertFalse((Path(empty_cwd) / ".scout").exists())
             finally:
                 os.chdir(orig_cwd)
+
+    def test_timeout_default_and_stack_aliases(self):
+        self.assertEqual(DEFAULT_SIDECAR_TIMEOUT, 15.0)
+        os.environ["SCOUT_SIDECAR_CONFIG"] = str(Path(self.tmp.name) / "nonexistent.json")
+        cfg_default = load_sidecar_config()
+        self.assertEqual(cfg_default.timeout, 15.0)
+
+        self.assertEqual(_normalize_lobsters_tag(["ts"]), "javascript")
+        self.assertEqual(_normalize_lobsters_tag(["js"]), "javascript")
+        self.assertEqual(_normalize_lobsters_tag(["golang"]), "go")
+        self.assertEqual(_normalize_lobsters_tag(["cargo"]), "rust")
+        self.assertEqual(_normalize_eol_product("", ["ts"]), "nodejs")
+        self.assertEqual(_normalize_eol_product("", ["golang"]), "go")
+        self.assertEqual(_normalize_eol_product("Cargo", ["rust"]), "rust")
+        self.assertEqual(_normalize_eol_product("", ["pg"]), "postgresql")
 
 
 if __name__ == "__main__":

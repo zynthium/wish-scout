@@ -416,7 +416,7 @@ def collect_selfhst(run_id: str, query: str, limit: int = 8, excerpt_limit: int 
     alt_map = directory.get("alternatives") if isinstance(directory.get("alternatives"), dict) else {}
 
     tokens = [t.lower() for t in query.split() if len(t) >= 2]
-    matches: list[tuple[dict[str, Any], list[str], list[str]]] = []
+    matches: list[tuple[int, dict[str, Any], list[str], list[str]]] = []
     for app in entries:
         if not isinstance(app, dict):
             continue
@@ -435,27 +435,26 @@ def collect_selfhst(run_id: str, query: str, limit: int = 8, excerpt_limit: int 
                 " ".join(alt_names),
             ]
         ).lower()
-        if not tokens or all(tok in haystack for tok in tokens) or (len(tokens) > 1 and any(tok in haystack for tok in tokens)):
-            # Prefer exact all-token match; keep score ordering later
-            matches.append((app, tag_names, alt_names))
+        matched_count = sum(1 for tok in tokens if tok in haystack) if tokens else 0
+        if not tokens:
+            matches.append((0, app, tag_names, alt_names))
+        elif len(tokens) <= 2:
+            if matched_count == len(tokens):
+                matches.append((matched_count, app, tag_names, alt_names))
+        else:
+            min_needed = max(2, (len(tokens) + 1) // 2)
+            if matched_count >= min_needed:
+                matches.append((matched_count, app, tag_names, alt_names))
 
-    # Sort all-token matches before partial matches
     if tokens:
-        matches.sort(
-            key=lambda tup: sum(
-                1
-                for tok in tokens
-                if tok in f"{tup[0].get('name', '')} {tup[0].get('description', '')} {' '.join(tup[1])} {' '.join(tup[2])}".lower()
-            ),
-            reverse=True,
-        )
+        matches.sort(key=lambda tup: tup[0], reverse=True)
 
-    raw_path, sha = archive_json(run_id, channel, [m[0] for m in matches[:limit]])
+    raw_path, sha = archive_json(run_id, channel, [m[1] for m in matches[:limit]])
     if not matches:
         return ChannelRunMeta(channel, "G2", ChannelStatus.CONFIRMED_ZERO.value, raw_archive_path=raw_path, raw_sha256=sha), []
 
     items = []
-    for idx, (app, tag_names, alt_names) in enumerate(matches[:limit], start=1):
+    for idx, (_mc, app, tag_names, alt_names) in enumerate(matches[:limit], start=1):
         desc = str(app.get("description") or "")
         if alt_names:
             desc = f"{desc} | alternatives: {', '.join(alt_names)}"

@@ -27,7 +27,16 @@ def decide_stop_or_dig(
             "depth": spec.depth,
             "hard_constraints": spec.hard_constraints,
             "bucket_summary": {
-                b: [{"id": i.evidence_id, "title": i.title, "score": i.rerank_score, "channel": i.channel} for i in items]
+                b: [
+                    {
+                        "id": i.evidence_id,
+                        "title": i.title,
+                        "score": i.rerank_score,
+                        "channel": i.channel,
+                        "evidence_tier": i.evidence_tier,
+                    }
+                    for i in items
+                ]
                 for b, items in curated_buckets.items()
             },
         }
@@ -53,12 +62,12 @@ def decide_stop_or_dig(
             }
 
     local_hits = curated_buckets.get("local", [])
-    if local_hits and local_hits[0].rerank_score >= 0.75:
+    if local_hits and local_hits[0].evidence_tier == "source_code" and local_hits[0].rerank_score >= 0.80:
         return [], {
             "mode": "rule_early_stop_fallback",
             "decision": StopDecision.STOP_SUFFICIENT.value,
             "confidence": 0.85,
-            "note": "Strong local match found; eligible for early exit.",
+            "note": "Strong local source-code match found; eligible for early exit.",
         }
 
     top_candidates = [
@@ -72,8 +81,8 @@ def decide_stop_or_dig(
     if spec.depth == DepthLevel.D3.value and top_candidates:
         has_source = any(
             i.evidence_tier in ("source_code", "runtime_test")
-            for b in ("evergreen", "nextgen", "alternative")
-            for i in curated_buckets.get(b, [])[:2]
+            for b in ("evergreen", "nextgen", "alternative", "health")
+            for i in curated_buckets.get(b, [])
         )
         if not has_source:
             gaps.append(NamedGap("source_code", top_candidates[:2], "D3 mode requires source_code/manifest evidence for shortlisted candidates"))

@@ -194,11 +194,12 @@ def verify_decision_card(
                 )
 
         # Depth-specific evidence tier enforcement
+        prefix = f"{note.strip()} " if note.strip() else ""
         if active_depth == DepthLevel.D1.value and label == ClaimLabel.SUPPORTED.value:
-            note = (note + " ").strip() + "[D1 shallow pass: README/metadata only, not verified via pitfalls or source]"
+            note = prefix + "[D1 shallow pass: README/metadata only, not verified via pitfalls or source]"
         elif strict_source_tier and label == ClaimLabel.SUPPORTED.value and ev.evidence_tier not in SOURCE_TIERS:
             gray = True
-            note = (note + " ").strip() + (
+            note = prefix + (
                 f"[D3 strict mode requires source_code/runtime_test, got {ev.evidence_tier}; downgraded for review]"
             )
 

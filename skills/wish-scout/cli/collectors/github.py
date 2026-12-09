@@ -191,16 +191,17 @@ def collect_github_repos(
 
 
 def _derive_topic_slugs(query: str) -> list[str]:
-    clean = [re.sub(r"[^a-z0-9-]+", "", tok.lower()) for tok in query.split()]
-    clean = [t.strip("-") for t in clean if t.strip("-")]
+    clean = [re.sub(r"[^a-z0-9-]+", "", tok.lower()).strip("-") for tok in query.split()]
+    clean = [t for t in clean if t]
     if not clean:
         return []
-    slugs = []
-    if len(clean) >= 2:
-        slugs.append("-".join(clean[:2]))
-    else:
-        slugs.append(clean[0])
-    return slugs
+    hyphenated = [t for t in clean if "-" in t and t not in GENERIC_TOPICS]
+    if hyphenated:
+        return hyphenated[:1]
+    specific = [t for t in clean if t not in GENERIC_TOPICS]
+    if 1 <= len(specific) <= 2:
+        return ["-".join(specific)]
+    return []
 
 
 def collect_github_topics(
@@ -238,6 +239,13 @@ def collect_github_topics(
         selected_topics = [t.lstrip("topic:").strip().lower() for t in topics if t.strip()][:3]
     else:
         selected_topics = _derive_topic_slugs(query)
+        if not selected_topics:
+            return ChannelRunMeta(
+                channel,
+                "G1",
+                ChannelStatus.DISABLED.value,
+                note="skipped blind multi-word topic guess; pass --seed-repos for topic expansion",
+            ), []
 
     if not selected_topics:
         return ChannelRunMeta(channel, "G1", ChannelStatus.CONFIRMED_ZERO.value, note="no valid topic slugs"), []
@@ -405,23 +413,29 @@ def collect_github_pitfalls(
 
     all_items: list[EvidenceItem] = []
     metas: list[ChannelRunMeta] = []
+    notes: list[str] = []
     if len(repo_list) == 1:
         m, its = _fetch_single_repo_pitfalls(run_id, repo_list[0], keywords, state, per_page, excerpt_limit)
         metas.append(m)
         all_items.extend(its)
+        notes.append(f"{repo_list[0]}:{m.status}" + (f"({m.note})" if m.note else ""))
     else:
+        by_idx: dict[int, tuple[ChannelRunMeta, list[EvidenceItem]]] = {}
         with ThreadPoolExecutor(max_workers=min(5, len(repo_list))) as pool:
-            futs = [
-                pool.submit(_fetch_single_repo_pitfalls, run_id, repo, keywords, state, per_page, excerpt_limit)
-                for repo in repo_list
-            ]
+            futs = {
+                pool.submit(_fetch_single_repo_pitfalls, run_id, repo, keywords, state, per_page, excerpt_limit): idx
+                for idx, repo in enumerate(repo_list)
+            }
             for fut in as_completed(futs):
-                m, its = fut.result()
-                metas.append(m)
-                all_items.extend(its)
+                idx = futs[fut]
+                by_idx[idx] = fut.result()
+        for idx, repo in enumerate(repo_list):
+            m, its = by_idx[idx]
+            metas.append(m)
+            all_items.extend(its)
+            notes.append(f"{repo}:{m.status}" + (f"({m.note})" if m.note else ""))
 
     total_fetched = sum(m.total_fetched for m in metas)
-    notes = [f"{r}:{m.status}" + (f"({m.note})" if m.note else "") for r, m in zip(repo_list, metas)]
     if all_items:
         agg_status = ChannelStatus.FOUND.value
     elif any(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas) and not any(
@@ -442,8 +456,8 @@ def collect_github_pitfalls(
             agg_status,
             total_fetched=total_fetched,
             returned_count=len(all_items),
-            raw_archive_path=metas[0].raw_archive_path if metas else "",
-            raw_sha256=metas[0].raw_sha256 if metas else "",
+            raw_archive_path=next((m.raw_archive_path for m in metas if m.raw_archive_path), ""),
+            raw_sha256=next((m.raw_sha256 for m in metas if m.raw_sha256), ""),
             note="; ".join(notes),
         ),
         all_items,
@@ -627,7 +641,7 @@ def collect_github_inspect(
 
     item = EvidenceItem(
         evidence_id=f"ev_inspect_{slug}",
-        bucket="evergreen",
+        bucket="health",
         channel=channel,
         title=f"{repo_full_name} (4D inspect)",
         source_url=repo_data.get("html_url", ""),
@@ -648,6 +662,7 @@ def collect_github_inspect(
             "top_contributors": top_contributors,
             "docs_signals": docs_signals,
             "manifest_name": manifest_name,
+            "manifest_verified": bool(manifest_snippet),
             "recent_commits": recent_commits[:3],
             "activity_sample": activity_sample,
         },

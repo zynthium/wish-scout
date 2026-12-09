@@ -6,7 +6,7 @@
 
 | 协议 | 请求端点解析 | 认证与请求形态 | 必需 / 默认字段 |
 |---|---|---|---|
-| `typesafe`（推荐，Jev） | `{api_base}/systemone`（默认 `https://api.typesafe.ai/v1/systemone`；若含 `openrouter.../alpha` 补 `/decisions`；已含 `/systemone` 或 `/decisions` 原样使用） | `Authorization: Bearer <api_key>`；原生发送 `{model, state, questions}`（5 条分块，支持 `noul` / `choice` 原语；超 30KB 附 `TypeSafe-Danger-Zone-Long-Context: true`） | `protocol=typesafe`；`api_base` 默认 `https://api.typesafe.ai/v1`，`model` 默认 `jev-latest` |
+| `typesafe`（推荐，Jev） | `{api_base}/systemone`（默认 `https://api.typesafe.ai/v1/systemone`；若含 `openrouter.../alpha` 补 `/decisions`；已含 `/systemone` 或 `/decisions` 原样使用） | `Authorization: Bearer <api_key>`；原生发送 `{model, state, questions}`（5 条分块、有限并发 `max_workers=4`、默认超时 `15.0s`，支持 `noul` / `choice` 原语；超 30KB 附 `TypeSafe-Danger-Zone-Long-Context: true`） | `protocol=typesafe`；`api_base` 默认 `https://api.typesafe.ai/v1`，`model` 默认 `jev-latest` |
 | `openai` | `{api_base}/chat/completions`（若已以 `/chat/completions` 结尾则原样使用） | `Authorization: Bearer <api_key>`（本地无鉴权网关可留空） | `protocol`, `api_base`, `model` |
 | `anthropic` | `{api_base}/v1/messages`（若已以 `/v1` 结尾则拼 `/messages`，`/messages` 则原样） | `x-api-key: <api_key>` + `anthropic-version: 2023-06-01` | `protocol`, `api_base`, `model` |
 | `custom` | 直接 `POST {api_base}` | `Authorization: Bearer <api_key>`（可选），发送 `{"task", "payload"}` | `protocol`, `api_base` |
@@ -29,7 +29,7 @@ export TYPESAFE_API_KEY="jv_live_..."
 # export SCOUT_DECISION_API_BASE="https://api.openai.com/v1"
 # export SCOUT_DECISION_MODEL="gpt-4o-mini"
 # export SCOUT_DECISION_API_KEY="sk-..."
-# export SCOUT_DECISION_TIMEOUT="8.0"
+# export SCOUT_DECISION_TIMEOUT="15.0"
 ```
 *(亦支持 `SCOUT_DECISION_API_URL` 别名：若 URL 指向 TypeSafe/SystemOne/OpenRouter Decisions 自动识别为 `typesafe`，否则默认 `custom`。)*
 
@@ -63,8 +63,8 @@ python3 skills/wish-scout/cli/scout.py sidecar-configure --clear
 
 - **`typesafe` 协议**：
   1. `ping` -> 单题 `noul`（`is_health_check`）连通性探针。
-  2. `safety_screen_batch` -> 5 条分块 `choice`（`SAFE | SUSPICIOUS_STRIPPED | INJECTION`）。
-  3. `rerank_batch` -> 5 条分块双 `noul`（`rel__<slug>` 相关性 + `conf__<slug>` 硬约束冲突），校准得分 `rel * (1 - 0.5 * conf)`，并累计 `usage` token/cost。
-  4. `stop_router` -> 4 题并行 `noul`（`sufficient` / `need_pitfalls` / `need_supply_chain` / `need_source_code`）。
+  2. `safety_screen_batch` -> 仅对**外网**条目执行 5 条分块 `choice`（`SAFE | SUSPICIOUS_STRIPPED | INJECTION`）；`local_repo`/`private_kb` 不外发检测。
+  3. `rerank_batch` -> 按桶预筛后（每桶送检上限 `max(quota*2, 8)`，`private_kb` 不外发非回环侧车）5 条分块双 `noul`（`rel__<slug>` + `conf__<slug>`，若 `hard_constraints` 为空则自动省略 `conf__*` 省一半用量），校准得分 `rel * (1 - 0.5 * conf)`，并线程安全累计 `usage` token/cost。
+  4. `stop_router` -> 4 题并行 `noul`（`sufficient` / `need_pitfalls` / `need_supply_chain` / `need_source_code`，输入携带 `evidence_tier`）。
   5. `claim_verify_batch` -> 5 条分块 `choice`（`SUPPORTED | CONTRADICTED | UNMENTIONED`）。
-- **`openai` / `anthropic` / `custom` 协议**：发送/返回对应 JSON 契约（`results` / `scores` / `decision`+`named_gaps` / `verifications`）。
+- **`openai` / `anthropic` / `custom` 协议**：发送/返回对应 JSON 契约（`results` / `scores` / `decision`+`named_gaps` / `verifications`）；`openai`/`anthropic` 超过 15 条自动分块并发，单块异常仅局部降级并保留已成功分块结果，不丢弃整阶段输出。

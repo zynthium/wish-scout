@@ -267,7 +267,7 @@ def collect_deps_and_osv(
 
     item = EvidenceItem(
         evidence_id=f"ev_deps_{re.sub(r'[^A-Za-z0-9._-]+', '_', package)}",
-        bucket="pitfalls",
+        bucket="health",
         channel=channel,
         title=f"deps+OSV: {deps_eco}:{package}@{resolved_ver or 'unpinned'}",
         source_url=f"https://deps.dev/{deps_eco}/{enc_pkg}",
@@ -311,7 +311,7 @@ def collect_scorecard(run_id: str, repo_full_name: str) -> tuple[ChannelRunMeta,
     checks_str = " | ".join(f"{k}={checks_map[k]}" for k in SCORECARD_KEY_CHECKS if k in checks_map)
     item = EvidenceItem(
         evidence_id=f"ev_scorecard_{slug}",
-        bucket="pitfalls",
+        bucket="health",
         channel=channel,
         title=f"OpenSSF Scorecard: {repo_full_name}",
         source_url=f"https://scorecard.dev/viewer/?uri=github.com/{repo_full_name}",
@@ -363,7 +363,7 @@ def collect_eol(run_id: str, product: str) -> tuple[ChannelRunMeta, list[Evidenc
     latest = releases[0] if isinstance(releases[0], dict) else {}
     item = EvidenceItem(
         evidence_id=f"ev_eol_{re.sub(r'[^A-Za-z0-9._-]+', '_', slug)}",
-        bucket="pitfalls",
+        bucket="health",
         channel=channel,
         title=f"EOL: {slug}",
         source_url=f"https://endoflife.date/{slug}",

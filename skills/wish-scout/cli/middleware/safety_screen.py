@@ -40,11 +40,12 @@ def screen_items(
 
     model_by_id: dict[str, dict[str, Any]] = {}
     used_model = False
-    if items and client.enabled:
+    external_items = [item for item in items if item.channel not in ("local_repo", "private_kb")]
+    if external_items and client.enabled:
         batch_payload = {
             "items": [
                 {"id": item.evidence_id, "channel": item.channel, "text": (item.content_excerpt or "")[:excerpt_limit]}
-                for item in items
+                for item in external_items
             ]
         }
         resp = client.decide("safety_screen_batch", batch_payload)

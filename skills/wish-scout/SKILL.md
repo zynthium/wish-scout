@@ -44,19 +44,20 @@ python3 <skill-dir>/cli/scout.py collect \
   --stack "<rust|python|js|ts|go|...>" \
   --constraints "<c1>" "<c2>"
 ```
-- `D1` 自动早停短路；`D2/D3` 若返回 `stop_router.decision == "DIG_DEEPER"` 或发现入围候选，针对 Top 2–5 候选补跑一轮定向深度体检（传 `--target-repos owner/repo1 owner/repo2` 并发拉取 `gh-inspect` 四维健康度、`gh-pitfalls` 与 `scorecard`，以及 `--package` / `--package-version` / `--context7-lib` / `--awesome-repos`）。
-- 如用户此前选择跳过侧车，追加 `--no-sidecar`。
+- `D1` 自动早停短路；Python/Go 首轮发现依托 `G1` GitHub 与可选搜索后，于二轮传 `--package` 查 `ecosystems`/`deps`+`OSV`。
+- `D2/D3` 若返回 `stop_router.decision == "DIG_DEEPER"` 或发现入围候选，针对 Top 2–5 候选**仅加测 `G4` 深度体检**（避免重跑 G0–G3 重复烧配额）：追加 `--include-groups G4 --target-repos owner/repo1 owner/repo2`（按需加 `--package <pkg> --package-version <ver> --ecosystem <eco>`）；如需拉官方文档或种子扩召回，可另附 `--context7-lib <lib_or_/org/repo>`（自动启用 `context7`）或 `--seed-repos <owner/repo> --include-channels gh-topics`、`--awesome-repos <owner/repo>`。
+- 如某渠道返回 `unavailable`（429/403）或 `D3` 需超越根清单验证核心实现源码，可用宿主搜索或零密钥 MCP（`Exa`/`Context7`/`DeepWiki`/`Grep.app`）补洞，并在决策卡如实披露状态。如此前跳过侧车，追加 `--no-sidecar`。
 
 ### Step 2: 起草决策卡、出厂核对与停等确认
-1. 参考 `<skill-dir>/references/decision-card-template.md`，将草稿写入临时目录 `$(dirname "<archive_paths.collect_batch>")/draft.json`（**严禁在用户业务仓下新建 `.scout/` 文件**）。
-2. 执行核对门禁：
+1. **分深度处置**：`D1` 极速摸底可跳过 `verify` 直接输出精简五路决策卡（标明未经 `G4` 排雷与健康体检）；`D2/D3` 严格按 `<skill-dir>/references/decision-card-template.md` §5 `draft.json` Schema 在临时目录 `$(dirname "<archive_paths.collect_batch>")/draft.json` 写入草稿（**严禁在用户业务仓下新建 `.scout/` 文件**）。
+2. 执行核对门禁（支持同时传入首轮与二轮 `collect_batch.json` 跨批核验）：
 ```bash
 python3 <skill-dir>/cli/scout.py verify \
-  --batch "<archive_paths.collect_batch>" \
+  --batch "<pass1_collect_batch>" "<pass2_collect_batch_if_any>" \
   --draft "<temp_dir>/draft.json" \
-  --depth "<D1|D2|D3>"
+  --depth "<D2|D3>"
 ```
-3. 修正所有 `blocked_claims`，核对 `downgraded_to_unverified`（`D3` 下纯 README 论断需补查源码或保留 `UNVERIFIED`），在终端完整输出五路决策卡（含侧车模式与渠道六态覆盖清单），然后**停止等待人类确认**。
+3. 修正所有 `blocked_claims`，核对 `downgraded_to_unverified`（`D3` 下纯 README 论断需补查核心源码证据或保留 `UNVERIFIED`），在终端完整输出五路决策卡（含侧车模式与渠道六态覆盖清单；若为 `COMPOSE` 注明 `[Infra]` 常青与 `[Workflow]` 灵活拼装边界），然后**停止等待人类确认**。
 
 ## 参考文档
 - 渠道路由与深度档位：`references/channel-routing.yaml`

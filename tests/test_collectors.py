@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -219,6 +221,9 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(m_d.status, ChannelStatus.FOUND.value)
             self.assertEqual(mock_osv.call_args[0][1]["package"]["ecosystem"], "PyPI")
             self.assertEqual(i_d[0].metrics["osv_vuln_count"], 1)
+            self.assertEqual(i_eol2[0].bucket, "health")
+            self.assertEqual(i_sc2[0].bucket, "health")
+            self.assertEqual(i_d[0].bucket, "health")
 
     def test_mcp_registry_npm_crates_hf_hn_arxiv(self):
         m_short, _ = collect_mcp_registry("r1", "ai")
@@ -308,7 +313,9 @@ class CollectorTests(unittest.TestCase):
 
             m_ins, i_ins = collect_github_inspect("r1", "a/r1", depth="D3")
             self.assertEqual(m_ins.status, ChannelStatus.FOUND.value)
+            self.assertEqual(i_ins[0].bucket, "health")
             self.assertEqual(i_ins[0].evidence_tier, "source_code")
+            self.assertTrue(i_ins[0].metrics["manifest_verified"])
             self.assertEqual(i_ins[0].metrics["top1_contributor_share_pct"], 80.0)
             self.assertTrue(i_ins[0].metrics["docs_signals"]["tests"])
             self.assertIn("tantivy", i_ins[0].content_excerpt)
@@ -335,6 +342,75 @@ class CollectorTests(unittest.TestCase):
 
         m_priv, _ = collect_private_kb("notes")
         self.assertEqual(m_priv.status, ChannelStatus.UNAVAILABLE.value)
+
+    def test_audit_regressions_pitfalls_order_topics_local_tiers_and_selfhst(self):
+        # 1. gh-pitfalls out-of-order concurrent completion must keep repo:status order deterministic
+        barrier = threading.Event()
+
+        def fake_ooo_pitfalls(url, *_a, **_kw):
+            if "a/r1" in url or "a%2Fr1" in url:
+                barrier.wait(timeout=1.0)
+                time.sleep(0.02)
+                return (
+                    {"total_count": 1, "items": [{"number": 1, "title": "Leak", "html_url": "https://github.com/a/r1/issues/1", "state": "open", "comments": 3, "body": "mem"}]},
+                    ChannelStatus.FOUND,
+                    200,
+                    "",
+                )
+            if "b/r2" in url or "b%2Fr2" in url:
+                barrier.set()
+                return ({"total_count": 0, "items": []}, ChannelStatus.FOUND, 200, "")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("cli.collectors.github.http_get_json", side_effect=fake_ooo_pitfalls):
+            m_ooo, items_ooo = collect_github_pitfalls("r_ooo", ["a/r1", "b/r2"])
+            self.assertEqual(m_ooo.status, ChannelStatus.FOUND.value)
+            self.assertEqual(len(items_ooo), 1)
+            self.assertTrue(m_ooo.note.startswith("a/r1:found; b/r2:confirmed-zero"), m_ooo.note)
+
+        # 2. gh-topics skips blind multi-word queries when no seed/topic is given, keeps 2-word topic
+        with patch("cli.collectors.github.http_get_json") as mock_gh:
+            m_blind, items_blind = collect_github_topics("r_top", "rust embedded full text search")
+            self.assertEqual(m_blind.status, ChannelStatus.DISABLED.value)
+            self.assertEqual(items_blind, [])
+            mock_gh.assert_not_called()
+
+        with patch(
+            "cli.collectors.github.http_get_json",
+            return_value=({"total_count": 1, "items": [{"id": 9, "full_name": "x/fts", "stargazers_count": 200, "html_url": "https://github.com/x/fts", "description": "fts"}]}, ChannelStatus.FOUND, 200, ""),
+        ) as mock_gh2:
+            m_ok, items_ok = collect_github_topics("r_top2", "rust vector search")
+            self.assertEqual(m_ok.status, ChannelStatus.FOUND.value)
+            self.assertEqual(len(items_ok), 1)
+            mock_gh2.assert_called_once()
+
+        # 3. local_repo ranks source_code above docs (.md) and multi-token above single-token
+        repo_dir = Path(self.tmp.name) / "ranked_repo"
+        repo_dir.mkdir()
+        (repo_dir / "README.md").write_text("tantivy embedded search rust guide\n", encoding="utf-8")
+        (repo_dir / "one.py").write_text("search = True\n", encoding="utf-8")
+        (repo_dir / "two.py").write_text("embedded_search = tantivy_index()\n", encoding="utf-8")
+
+        m_rank, i_rank = collect_local_repo("tantivy embedded search", repo_path=str(repo_dir))
+        if m_rank.status == ChannelStatus.FOUND.value:
+            self.assertEqual(i_rank[0].evidence_tier, "source_code")
+            self.assertTrue(i_rank[0].title.startswith("two.py:"))
+            doc_hits = [it for it in i_rank if it.title.startswith("README.md:")]
+            self.assertTrue(all(it.evidence_tier == "official_doc" for it in doc_hits))
+
+        # 4. selfhst rejects single-word noise on a 4-token query while accepting majority matches
+        selfhst_payload = {
+            "entries": [
+                {"name": "NotePad", "description": "Generic plain text editor", "tags": [], "alternatives": []},
+                {"name": "Meili", "description": "Embedded full text search engine", "tags": [], "alternatives": []},
+            ],
+            "tags": {},
+            "alternatives": {},
+        }
+        with patch("cli.collectors.ecosystem_ai.http_get_json", return_value=(selfhst_payload, ChannelStatus.FOUND, 200, "")):
+            m_sh, i_sh = collect_selfhst("r_sh", "rust embedded full text search")
+            self.assertEqual(m_sh.status, ChannelStatus.FOUND.value)
+            self.assertEqual([it.title for it in i_sh], ["Meili"])
 
 
 if __name__ == "__main__":

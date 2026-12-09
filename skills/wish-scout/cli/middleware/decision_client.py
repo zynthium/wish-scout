@@ -1,13 +1,15 @@
 """Multi-protocol sidecar decision-model HTTP client (typesafe Jev / openai / anthropic / custom)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 from cli.config import (
     DEFAULT_TYPESAFE_API_BASE,
@@ -21,7 +23,9 @@ from cli.config import (
 )
 
 TYPESAFE_CHUNK_SIZE = 5
+TYPESAFE_MAX_WORKERS = 4
 TYPESAFE_LONG_CONTEXT_BYTES = 30000
+LLM_CHUNK_SIZE = 15
 
 TASK_SYSTEM_PROMPTS = {
     "ping": 'Reply strictly with JSON: {"ok": true}',
@@ -191,6 +195,7 @@ class DecisionModelClient:
             config_path=base_cfg.config_path,
         )
         self.disabled = bool(disabled)
+        self._lock = threading.Lock()
         self.last_error: str = ""
         self.usage_totals: dict[str, Any] = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0}
 
@@ -232,13 +237,66 @@ class DecisionModelClient:
     def _accumulate_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
-        for key in ("input_tokens", "output_tokens"):
-            val = usage.get(key)
-            if isinstance(val, (int, float)):
-                self.usage_totals[key] += int(val)
-        cost_val = usage.get("cost")
-        if isinstance(cost_val, (int, float)):
-            self.usage_totals["cost"] += float(cost_val)
+        with self._lock:
+            for key in ("input_tokens", "output_tokens"):
+                val = usage.get(key)
+                if isinstance(val, (int, float)):
+                    self.usage_totals[key] += int(val)
+            cost_val = usage.get("cost")
+            if isinstance(cost_val, (int, float)):
+                self.usage_totals["cost"] += float(cost_val)
+
+    def _format_exc(self, exc: Exception) -> str:
+        if isinstance(exc, urllib.error.HTTPError):
+            detail = ""
+            try:
+                if exc.fp:
+                    detail = exc.read().decode("utf-8", errors="replace").strip()[:220]
+            except Exception:
+                detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            msg = f"HTTP {exc.code}: {exc.reason}" + (f" - {detail}" if detail else "")
+            return _sanitize_error(msg, self.config.api_key)
+        return _sanitize_error(str(exc), self.config.api_key)
+
+    def _run_chunks_concurrently(
+        self,
+        chunks: list[list[Any]],
+        worker: Callable[[list[Any]], list[dict[str, Any]]],
+        max_workers: int = TYPESAFE_MAX_WORKERS,
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        if not chunks:
+            return [], 0, ""
+        if len(chunks) == 1:
+            try:
+                return list(worker(chunks[0])), 1, ""
+            except Exception as exc:
+                return [], 0, self._format_exc(exc)
+
+        by_idx: dict[int, list[dict[str, Any]]] = {}
+        succeeded = 0
+        errors: list[tuple[int, str]] = []
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(chunks))) as pool:
+            futs = {pool.submit(worker, chunk): idx for idx, chunk in enumerate(chunks)}
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                try:
+                    by_idx[idx] = list(fut.result())
+                    succeeded += 1
+                except Exception as exc:
+                    errors.append((idx, self._format_exc(exc)))
+
+        merged: list[dict[str, Any]] = []
+        for idx in range(len(chunks)):
+            if idx in by_idx:
+                merged.extend(by_idx[idx])
+        errors.sort(key=lambda e: e[0])
+        first_err = errors[0][1] if errors else ""
+        return merged, succeeded, first_err
 
     def _post_typesafe(self, state: Any, questions: dict[str, Any]) -> dict[str, Any]:
         endpoint = resolve_typesafe_endpoint(self.config.api_base)
@@ -288,9 +346,11 @@ class DecisionModelClient:
 
         if task == "safety_screen_batch":
             items = list(payload.get("items") or [])
-            results: list[dict[str, Any]] = []
-            for start in range(0, len(items), TYPESAFE_CHUNK_SIZE):
-                chunk = items[start : start + TYPESAFE_CHUNK_SIZE]
+            chunks = [items[i : i + TYPESAFE_CHUNK_SIZE] for i in range(0, len(items), TYPESAFE_CHUNK_SIZE)]
+            if not chunks:
+                return {"results": []}
+
+            def _do_safety(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 mapped = _make_slug_map(chunk, "id")
                 state = {
                     "items": {
@@ -312,30 +372,40 @@ class DecisionModelClient:
                 }
                 resp = self._post_typesafe(state, questions)
                 answers = resp.get("answers") or {}
+                out: list[dict[str, Any]] = []
                 for slug, it in mapped:
                     ans = answers.get(f"safety__{slug}")
                     if isinstance(ans, dict) and ans.get("choice") in ("SAFE", "SUSPICIOUS_STRIPPED", "INJECTION"):
                         conf = ans.get("confidence")
-                        results.append(
+                        out.append(
                             {
                                 "id": it["id"],
                                 "label": ans["choice"],
                                 "confidence": float(conf) if isinstance(conf, (int, float)) else 0.85,
                             }
                         )
+                return out
+
+            results, ok_cnt, first_err = self._run_chunks_concurrently(chunks, _do_safety)
+            if ok_cnt == 0:
+                raise RuntimeError(first_err or "all sidecar chunks failed")
+            if first_err:
+                with self._lock:
+                    self.last_error = f"partial_chunk_fallback: {first_err}"
             return {"results": results}
 
         if task == "rerank_batch":
             items = list(payload.get("items") or [])
-            scores: list[dict[str, Any]] = []
+            chunks = [items[i : i + TYPESAFE_CHUNK_SIZE] for i in range(0, len(items), TYPESAFE_CHUNK_SIZE)]
+            if not chunks:
+                return {"scores": []}
             goal = payload.get("goal", "")
-            constraints = payload.get("hard_constraints") or []
-            for start in range(0, len(items), TYPESAFE_CHUNK_SIZE):
-                chunk = items[start : start + TYPESAFE_CHUNK_SIZE]
+            constraints = [str(c).strip() for c in (payload.get("hard_constraints") or []) if str(c).strip()]
+
+            def _do_rerank(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 mapped = _make_slug_map(chunk, "id")
-                state = {
+                state: dict[str, Any] = {
                     "goal": goal,
-                    "hard_constraints": constraints,
                     "items": {
                         slug: {
                             "bucket": it.get("bucket", ""),
@@ -345,6 +415,8 @@ class DecisionModelClient:
                         for slug, it in mapped
                     },
                 }
+                if constraints:
+                    state["hard_constraints"] = constraints
                 questions: dict[str, Any] = {}
                 for slug, _ in mapped:
                     questions[f"rel__{slug}"] = {
@@ -355,24 +427,30 @@ class DecisionModelClient:
                             "false": "Unrelated to `goal` or only shares vague/generic keywords.",
                         },
                     }
-                    questions[f"conf__{slug}"] = {
-                        "type": "noul",
-                        "instructions": f"Does `items.{slug}` violate any constraint in `hard_constraints`?",
-                        "criteria": {
-                            "true": "Facts explicitly show a violation of a hard constraint (e.g., forbidden license, daemon required when disallowed).",
-                            "false": "No hard constraint violation is shown (missing info alone is not a violation).",
-                        },
-                    }
+                    if constraints:
+                        questions[f"conf__{slug}"] = {
+                            "type": "noul",
+                            "instructions": f"Does `items.{slug}` violate any constraint in `hard_constraints`?",
+                            "criteria": {
+                                "true": "Facts explicitly show a violation of a hard constraint (e.g., forbidden license, daemon required when disallowed).",
+                                "false": "No hard constraint violation is shown (missing info alone is not a violation).",
+                            },
+                        }
                 resp = self._post_typesafe(state, questions)
                 answers = resp.get("answers") or {}
+                out: list[dict[str, Any]] = []
                 for slug, it in mapped:
                     rel_val = (answers.get(f"rel__{slug}") or {}).get("noul")
-                    conf_val = (answers.get(f"conf__{slug}") or {}).get("noul")
+                    conf_val = (answers.get(f"conf__{slug}") or {}).get("noul") if constraints else 0.0
                     if isinstance(rel_val, (int, float)):
                         rel = float(rel_val)
-                        conf = float(conf_val) if isinstance(conf_val, (int, float)) else 0.0
-                        calibrated = round(max(0.0, min(1.0, rel * (1.0 - 0.5 * conf))), 4)
-                        scores.append(
+                        conf = float(conf_val) if (constraints and isinstance(conf_val, (int, float))) else 0.0
+                        calibrated = (
+                            round(max(0.0, min(1.0, rel * (1.0 - 0.5 * conf))), 4)
+                            if constraints
+                            else round(max(0.0, min(1.0, rel)), 4)
+                        )
+                        out.append(
                             {
                                 "id": it["id"],
                                 "score": calibrated,
@@ -380,6 +458,14 @@ class DecisionModelClient:
                                 "conflict": round(conf, 4),
                             }
                         )
+                return out
+
+            scores, ok_cnt, first_err = self._run_chunks_concurrently(chunks, _do_rerank)
+            if ok_cnt == 0:
+                raise RuntimeError(first_err or "all sidecar chunks failed")
+            if first_err:
+                with self._lock:
+                    self.last_error = f"partial_chunk_fallback: {first_err}"
             return {"scores": scores}
 
         if task == "stop_router":
@@ -465,10 +551,12 @@ class DecisionModelClient:
 
         if task == "claim_verify_batch":
             claims = list(payload.get("claims") or [])
+            chunks = [claims[i : i + TYPESAFE_CHUNK_SIZE] for i in range(0, len(claims), TYPESAFE_CHUNK_SIZE)]
+            if not chunks:
+                return {"verifications": []}
             depth = payload.get("depth", "D2")
-            verifications: list[dict[str, Any]] = []
-            for start in range(0, len(claims), TYPESAFE_CHUNK_SIZE):
-                chunk = claims[start : start + TYPESAFE_CHUNK_SIZE]
+
+            def _do_verify(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 mapped = _make_slug_map(chunk, "claim_id")
                 state = {
                     "depth": depth,
@@ -491,6 +579,7 @@ class DecisionModelClient:
                 }
                 resp = self._post_typesafe(state, questions)
                 answers = resp.get("answers") or {}
+                out: list[dict[str, Any]] = []
                 for slug, c in mapped:
                     ans = answers.get(f"verify__{slug}")
                     if isinstance(ans, dict) and ans.get("choice") in ("SUPPORTED", "CONTRADICTED", "UNMENTIONED"):
@@ -501,7 +590,7 @@ class DecisionModelClient:
                             p_str = ", ".join(f"{k}={round(float(v), 2)}" for k, v in probs.items() if isinstance(v, (int, float)))
                             if p_str:
                                 note = f"jev probs({p_str})"
-                        verifications.append(
+                        out.append(
                             {
                                 "claim_id": c["claim_id"],
                                 "label": ans["choice"],
@@ -509,9 +598,77 @@ class DecisionModelClient:
                                 "note": note,
                             }
                         )
+                return out
+
+            verifications, ok_cnt, first_err = self._run_chunks_concurrently(chunks, _do_verify)
+            if ok_cnt == 0:
+                raise RuntimeError(first_err or "all sidecar chunks failed")
+            if first_err:
+                with self._lock:
+                    self.last_error = f"partial_chunk_fallback: {first_err}"
             return {"verifications": verifications}
 
         raise ValueError(f"Unsupported task for typesafe protocol: {task}")
+
+    def _post_openai_task(self, sys_prompt: str, task: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = _build_openai_url(self.config.api_base)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        req_body = {
+            "model": self.config.model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
+            ],
+        }
+        resp = self._post_json(url, req_body, headers)
+        choices = resp.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("OpenAI response missing choices[0]")
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+        if not isinstance(content, str):
+            raise ValueError("OpenAI response missing string content")
+        parsed = json.loads(_strip_json_fences(content))
+        if not isinstance(parsed, dict):
+            raise ValueError("OpenAI content JSON must be an object")
+        return parsed
+
+    def _post_anthropic_task(self, sys_prompt: str, task: str, payload: dict[str, Any]) -> dict[str, Any]:
+        url = _build_anthropic_url(self.config.api_base)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if self.config.api_key:
+            headers["x-api-key"] = self.config.api_key
+        req_body = {
+            "model": self.config.model,
+            "max_tokens": 2048,
+            "temperature": 0,
+            "system": sys_prompt,
+            "messages": [
+                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
+            ],
+        }
+        resp = self._post_json(url, req_body, headers)
+        blocks = resp.get("content") or []
+        text_parts = [
+            str(b.get("text") or "")
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        if not text_parts:
+            raise ValueError("Anthropic response missing text content block")
+        parsed = json.loads(_strip_json_fences("\n".join(text_parts)))
+        if not isinstance(parsed, dict):
+            raise ValueError("Anthropic content JSON must be an object")
+        return parsed
 
     def _call_protocol(self, task: str, payload: dict[str, Any]) -> dict[str, Any]:
         proto = self.config.protocol
@@ -529,92 +686,49 @@ class DecisionModelClient:
                 headers["Authorization"] = f"Bearer {self.config.api_key}"
             return self._post_json(self.config.api_base, {"task": task, "payload": payload}, headers)
 
-        if proto == "openai":
-            url = _build_openai_url(self.config.api_base)
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            if self.config.api_key:
-                headers["Authorization"] = f"Bearer {self.config.api_key}"
-            req_body = {
-                "model": self.config.model,
-                "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
-                ],
-            }
-            resp = self._post_json(url, req_body, headers)
-            choices = resp.get("choices") or []
-            if not choices or not isinstance(choices[0], dict):
-                raise ValueError("OpenAI response missing choices[0]")
-            content = (choices[0].get("message") or {}).get("content")
-            if isinstance(content, list):
-                content = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
-            if not isinstance(content, str):
-                raise ValueError("OpenAI response missing string content")
-            parsed = json.loads(_strip_json_fences(content))
-            if not isinstance(parsed, dict):
-                raise ValueError("OpenAI content JSON must be an object")
-            return parsed
+        if proto in ("openai", "anthropic"):
+            poster = self._post_openai_task if proto == "openai" else self._post_anthropic_task
+            batch_spec = {
+                "safety_screen_batch": ("items", "results"),
+                "rerank_batch": ("items", "scores"),
+                "claim_verify_batch": ("claims", "verifications"),
+            }.get(task)
+            if batch_spec:
+                in_key, out_key = batch_spec
+                entries = list(payload.get(in_key) or [])
+                if not entries:
+                    return {out_key: []}
+                if len(entries) > LLM_CHUNK_SIZE:
+                    chunks = [entries[i : i + LLM_CHUNK_SIZE] for i in range(0, len(entries), LLM_CHUNK_SIZE)]
 
-        if proto == "anthropic":
-            url = _build_anthropic_url(self.config.api_base)
-            headers = {
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "anthropic-version": "2023-06-01",
-            }
-            if self.config.api_key:
-                headers["x-api-key"] = self.config.api_key
-            req_body = {
-                "model": self.config.model,
-                "max_tokens": 1024,
-                "temperature": 0,
-                "system": sys_prompt,
-                "messages": [
-                    {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
-                ],
-            }
-            resp = self._post_json(url, req_body, headers)
-            blocks = resp.get("content") or []
-            text_parts = [
-                str(b.get("text") or "")
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            if not text_parts:
-                raise ValueError("Anthropic response missing text content block")
-            parsed = json.loads(_strip_json_fences("\n".join(text_parts)))
-            if not isinstance(parsed, dict):
-                raise ValueError("Anthropic content JSON must be an object")
-            return parsed
+                    def _do_llm_chunk(chunk: list[Any]) -> list[dict[str, Any]]:
+                        sub_payload = dict(payload)
+                        sub_payload[in_key] = chunk
+                        res = poster(sys_prompt, task, sub_payload)
+                        return [x for x in (res.get(out_key) or []) if isinstance(x, dict)]
+
+                    merged, ok_cnt, first_err = self._run_chunks_concurrently(chunks, _do_llm_chunk)
+                    if ok_cnt == 0:
+                        raise RuntimeError(first_err or "all sidecar chunks failed")
+                    if first_err:
+                        with self._lock:
+                            self.last_error = f"partial_chunk_fallback: {first_err}"
+                    return {out_key: merged}
+            return poster(sys_prompt, task, payload)
 
         raise ValueError(f"Unsupported protocol: {proto}")
 
     def decide(self, task: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         if not self.enabled:
             return None
-        try:
-            res = self._call_protocol(task, payload)
+        with self._lock:
             self.last_error = ""
-            return res
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                if exc.fp:
-                    detail = exc.read().decode("utf-8", errors="replace").strip()[:220]
-            except Exception:
-                detail = ""
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            msg = f"HTTP {exc.code}: {exc.reason}" + (f" - {detail}" if detail else "")
-            self.last_error = _sanitize_error(msg, self.config.api_key)
-            return None
+        try:
+            return self._call_protocol(task, payload)
         except Exception as exc:
-            self.last_error = _sanitize_error(str(exc), self.config.api_key)
+            msg = self._format_exc(exc)
+            with self._lock:
+                self.last_error = msg
             return None
 
     def ping(self) -> dict[str, Any]:

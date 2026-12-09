@@ -56,6 +56,51 @@ from cli.schemas import (
 from cli.storage.raw_archive import archive_json
 
 
+LOBSTERS_TAG_ALIASES: dict[str, str] = {
+    "js": "javascript",
+    "ts": "javascript",
+    "typescript": "javascript",
+    "node": "nodejs",
+    "golang": "go",
+    "py": "python",
+    "rs": "rust",
+    "cargo": "rust",
+}
+
+EOL_PRODUCT_ALIASES: dict[str, str] = {
+    "js": "nodejs",
+    "ts": "nodejs",
+    "node": "nodejs",
+    "typescript": "nodejs",
+    "javascript": "nodejs",
+    "py": "python",
+    "pypi": "python",
+    "golang": "go",
+    "cargo": "rust",
+    "rs": "rust",
+    "pg": "postgresql",
+    "postgres": "postgresql",
+    "k8s": "kubernetes",
+}
+
+
+def _normalize_lobsters_tag(stack: list[str]) -> str:
+    if not stack:
+        return "programming"
+    raw = stack[0].strip().lower()
+    if not raw:
+        return "programming"
+    return LOBSTERS_TAG_ALIASES.get(raw, raw)
+
+
+def _normalize_eol_product(package: str, stack: list[str]) -> str:
+    raw = package.strip().lower() or (stack[0].strip().lower() if stack else "")
+    if not raw:
+        return ""
+    tok = raw.split()[0]
+    return EOL_PRODUCT_ALIASES.get(tok, tok)
+
+
 def _infer_ecosystem(explicit: str, tech_stack: list[str]) -> str:
     if explicit:
         return explicit.lower()
@@ -188,7 +233,7 @@ def _build_collector_task(
     if ch_id == "lobsters":
         return lambda: collect_lobsters(
             run_id,
-            spec.tech_stack[0] if spec.tech_stack else "programming",
+            _normalize_lobsters_tag(spec.tech_stack),
             excerpt_limit=excerpt_limit,
         )
     if ch_id == "mcp-registry":
@@ -205,7 +250,7 @@ def _build_collector_task(
             return lambda: collect_context7(run_id, spec.query, library_id=c7_lib, excerpt_limit=excerpt_limit)
         return lambda: collect_context7(run_id, spec.query, library_name=c7_lib, excerpt_limit=excerpt_limit)
     if ch_id == "eol":
-        product = args.package.strip() or (spec.tech_stack[0] if spec.tech_stack else "")
+        product = _normalize_eol_product(args.package, spec.tech_stack)
         if not product:
             return lambda: (
                 ChannelRunMeta("eol", "G4", ChannelStatus.DISABLED.value, note="requires --package or --stack for EOL check"),
@@ -251,6 +296,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
     exclude_channels = list(args.exclude_channels or [])
     if args.awesome_repos and "awesome-list" not in include_channels and "awesome-list" not in exclude_channels:
         include_channels.append("awesome-list")
+    if args.context7_lib.strip() and "context7" not in include_channels and "context7" not in exclude_channels:
+        include_channels.append("context7")
 
     active_defs, skipped_metas = resolve_channels(
         intent=args.intent,
@@ -311,9 +358,58 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+_CHANNEL_STATUS_RANK: dict[str, int] = {
+    ChannelStatus.FOUND.value: 5,
+    ChannelStatus.CONFIRMED_ZERO.value: 4,
+    ChannelStatus.NONE_FOUND.value: 3,
+    ChannelStatus.UNAUTHORIZED.value: 2,
+    ChannelStatus.UNAVAILABLE.value: 1,
+    ChannelStatus.DISABLED.value: 0,
+}
+
+
+def _load_merged_batches(batch_paths: list[str]) -> CollectBatch:
+    batches: list[CollectBatch] = []
+    for p in batch_paths:
+        raw = json.loads(Path(p).read_text(encoding="utf-8"))
+        batches.append(CollectBatch.from_dict(raw))
+    if not batches:
+        raise ValueError("At least one --batch file is required")
+
+    base = batches[0]
+    selected_groups = sorted({g for b in batches for g in (b.query_spec.selected_groups or [])})
+    base.query_spec.selected_groups = selected_groups
+
+    ch_map: dict[tuple[str, str], ChannelRunMeta] = {}
+    item_map: dict[str, EvidenceItem] = {}
+    for b in batches:
+        for ch in b.channels:
+            key = (ch.channel, ch.group)
+            if key not in ch_map or _CHANNEL_STATUS_RANK.get(ch.status, 0) >= _CHANNEL_STATUS_RANK.get(
+                ch_map[key].status, 0
+            ):
+                ch_map[key] = ch
+        for it in b.items:
+            item_map[it.evidence_id] = it
+
+    return CollectBatch(
+        run_id=base.run_id,
+        query_spec=base.query_spec,
+        channels=list(ch_map.values()),
+        items=list(item_map.values()),
+    )
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
-    batch = CollectBatch.from_dict(json.loads(Path(args.batch).read_text(encoding="utf-8")))
-    draft = DecisionCardDraft.from_dict(json.loads(Path(args.draft).read_text(encoding="utf-8")))
+    batch_paths = [args.batch] if isinstance(args.batch, str) else list(args.batch)
+    try:
+        batch = _load_merged_batches(batch_paths)
+        draft_raw = json.loads(Path(args.draft).read_text(encoding="utf-8"))
+        draft = DecisionCardDraft.from_dict(draft_raw)
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
     client = DecisionModelClient(disabled=args.no_sidecar)
     verified = verify_decision_card(batch, draft, client, depth=args.depth or None)
     print(json.dumps(verified.to_dict(), ensure_ascii=False, indent=2))
@@ -427,8 +523,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--no-sidecar", action="store_true")
     p_rep.set_defaults(func=cmd_replay)
 
-    p_ver = sub.add_parser("verify", help="Verify DecisionCardDraft claims against archived CollectBatch")
-    p_ver.add_argument("--batch", required=True)
+    p_ver = sub.add_parser("verify", help="Verify DecisionCardDraft claims against archived CollectBatch(es)")
+    p_ver.add_argument("--batch", nargs="+", required=True)
     p_ver.add_argument("--draft", required=True)
     p_ver.add_argument("--depth", default="", choices=["", "D1", "D2", "D3"])
     p_ver.add_argument("--no-sidecar", action="store_true")
@@ -447,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--protocol", default="", choices=["", "typesafe", "openai", "anthropic", "custom"])
     p_sc.add_argument("--api-base", default="")
     p_sc.add_argument("--model", default="")
-    p_sc.add_argument("--timeout", type=float, default=8.0)
+    p_sc.add_argument("--timeout", type=float, default=15.0)
     p_sc.add_argument("--api-key-stdin", action="store_true")
     p_sc.add_argument("--api-key-file", default="")
     p_sc.add_argument("--api-key", default="")

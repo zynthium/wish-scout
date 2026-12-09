@@ -3,7 +3,7 @@ version: "1.0.0"
 
 defaults:
   depth: "D2"
-  timeout_seconds: 8.0
+  timeout_seconds: 15.0
   gray_zone_low: 0.45
   gray_zone_high: 0.75
   bucket_quotas:
@@ -11,7 +11,8 @@ defaults:
     evergreen: 4
     nextgen: 4
     alternative: 3
-    pitfalls: 4
+    health: 8
+    pitfalls: 6
     academic: 3
 
 depth_profiles:

@@ -18,6 +18,7 @@ SCOUT_PY = CLI_ROOT / "cli/scout.py"
 if str(CLI_ROOT) not in sys.path:
     sys.path.insert(0, str(CLI_ROOT))
 
+from cli.middleware.bucket_rerank import rerank_by_buckets  # noqa: E402
 from cli.middleware.claim_verifier import verify_decision_card  # noqa: E402
 from cli.middleware.decision_client import (  # noqa: E402
     DecisionModelClient,
@@ -26,7 +27,9 @@ from cli.middleware.decision_client import (  # noqa: E402
     resolve_typesafe_endpoint,
 )
 from cli.middleware.pipeline import run_curation_pipeline  # noqa: E402
-from cli.schemas import CollectBatch, ClaimItem, DecisionCardDraft, EvidenceItem, QuerySpec  # noqa: E402
+from cli.middleware.safety_screen import screen_items  # noqa: E402
+from cli.middleware.stop_router import decide_stop_or_dig  # noqa: E402
+from cli.schemas import CollectBatch, ClaimItem, CuratedItem, DecisionCardDraft, EvidenceItem, QuerySpec  # noqa: E402
 
 
 class _FakeSidecarResponse:
@@ -209,6 +212,8 @@ class MiddlewareAndSidecarTests(unittest.TestCase):
             self.assertEqual(ver.gate_status, "NEEDS_REVISION")
             self.assertIn("c_contradicted", ver.blocked_claims)
             self.assertIn("c_supported", ver.downgraded_to_unverified)
+            sup_note = next(v.note for v in ver.verifications if v.claim_id == "c_supported")
+            self.assertIn("jev probs(SUPPORTED=0.91) [D3 strict mode", sup_note)
 
     def test_curation_pipeline_and_claim_verifier_multi_clause_fix(self):
         batch = CollectBatch.from_dict(
@@ -355,6 +360,258 @@ class MiddlewareAndSidecarTests(unittest.TestCase):
         self.assertEqual(r_ver.returncode, 2)
         ver_json = json.loads(r_ver.stdout)
         self.assertEqual(ver_json["gate_status"], "NEEDS_REVISION")
+
+    def test_large_batch_health_pitfalls_preservation_privacy_and_partial_fallback(self):
+        items: list[EvidenceItem] = [
+            EvidenceItem("ev_local_1", "local", "local_repo", "mod.rs:1", "file:///repo/mod.rs", evidence_tier="source_code", content_excerpt="embedded search"),
+            EvidenceItem("ev_priv_1", "local", "private_kb", "notes.md:1", "file:///priv/notes.md", evidence_tier="official_doc", content_excerpt="internal notes"),
+        ]
+        items.extend(
+            EvidenceItem(f"ev_eg_{i}", "evergreen", "gh-evergreen", f"repo/eg{i}", f"https://github.com/r/eg{i}", content_excerpt="Rust full text search library")
+            for i in range(20)
+        )
+        items.extend(
+            [
+                EvidenceItem("ev_inspect_1", "health", "gh-inspect", "quickwit-oss/tantivy (4D inspect)", "https://github.com/quickwit-oss/tantivy", evidence_tier="source_code", content_excerpt="Rust embedded full text search manifest"),
+                EvidenceItem("ev_inspect_2", "health", "gh-inspect", "meilisearch/meilisearch (4D inspect)", "https://github.com/meilisearch/meilisearch", evidence_tier="source_code", content_excerpt="Search server"),
+                EvidenceItem("ev_deps_1", "health", "deps", "deps+OSV: cargo:tantivy", "https://deps.dev/cargo/tantivy", evidence_tier="official_doc", content_excerpt="tantivy dependencies"),
+                EvidenceItem("ev_sc_1", "health", "scorecard", "OpenSSF Scorecard: quickwit-oss/tantivy", "https://scorecard.dev/viewer/?uri=github.com/quickwit-oss/tantivy", evidence_tier="official_doc", content_excerpt="Score=7.5/10"),
+            ]
+        )
+        items.extend(
+            EvidenceItem(f"ev_hn_{i}", "pitfalls", "hn-pitfalls", f"HN comment {i}", f"https://news.ycombinator.com/item?id={i}", content_excerpt="rust full text search discussion")
+            for i in range(10)
+        )
+        items.extend(
+            EvidenceItem(f"ev_gh_pit_{i}", "pitfalls", "gh-pitfalls", f"tantivy#{i}: issue", f"https://github.com/quickwit-oss/tantivy/issues/{i}", content_excerpt="issue details")
+            for i in range(6)
+        )
+
+        batch = CollectBatch(
+            run_id="large_batch_test",
+            query_spec=QuerySpec(goal="Rust embedded full-text search", query="rust embedded full text search", hard_constraints=[], depth="D3"),
+            items=items,
+        )
+
+        recorded: list[dict] = []
+
+        def fake_jev_calls(req, timeout=15.0):
+            body = json.loads(req.data.decode("utf-8"))
+            recorded.append(body)
+            qs = body["questions"]
+            answers = {}
+            for qk in qs:
+                if qk.startswith("safety__"):
+                    answers[qk] = {"type": "choice", "choice": "SAFE", "confidence": 0.96}
+                elif qk.startswith("rel__"):
+                    slug = qk.split("__", 1)[1]
+                    if slug == "ev_eg_5":
+                        raise TimeoutError("simulated chunk timeout")
+                    answers[qk] = {"type": "noul", "noul": 0.88}
+                elif qk in ("sufficient", "need_pitfalls", "need_supply_chain", "need_source_code"):
+                    answers[qk] = {"type": "noul", "noul": 0.1 if qk != "sufficient" else 0.9}
+            return _FakeSidecarResponse({"model": body["model"], "answers": answers, "usage": {"input_tokens": 50, "output_tokens": 0, "cost": 0.0}})
+
+        client = DecisionModelClient(protocol="typesafe", api_key="jv_live_mock")
+        with patch("cli.middleware.decision_client._SAFE_OPENER.open", side_effect=fake_jev_calls):
+            curated = run_curation_pipeline(batch, client)
+
+        # Health bucket preserves all 4 targeted health records; pitfalls reserves gh-pitfalls
+        health_ids = {i.evidence_id for i in curated.curated_buckets["health"]}
+        self.assertEqual(health_ids, {"ev_inspect_1", "ev_inspect_2", "ev_deps_1", "ev_sc_1"})
+        pitfall_ids = [i.evidence_id for i in curated.curated_buckets["pitfalls"]]
+        self.assertGreaterEqual(sum(1 for eid in pitfall_ids if eid.startswith("ev_gh_pit_")), 4)
+
+        # safety_screen never sends local_repo / private_kb; rerank never leaks <untrusted_external_data> or private_kb; empty constraints omit conf__
+        safety_ids = set()
+        rerank_ids = set()
+        rerank_excerpts = []
+        stop_summary = None
+        for call in recorded:
+            q_keys = list(call["questions"].keys())
+            if any(k.startswith("safety__") for k in q_keys):
+                safety_ids.update(call["state"]["items"].keys())
+            elif any(k.startswith("rel__") for k in q_keys):
+                self.assertFalse(any(k.startswith("conf__") for k in q_keys))
+                rerank_ids.update(call["state"]["items"].keys())
+                rerank_excerpts.extend(v["excerpt"] for v in call["state"]["items"].values())
+            elif "sufficient" in q_keys:
+                stop_summary = call["state"]["bucket_summary"]
+
+        self.assertNotIn("ev_local_1", safety_ids)
+        self.assertNotIn("ev_priv_1", safety_ids)
+        self.assertNotIn("ev_priv_1", rerank_ids)
+        self.assertTrue(rerank_excerpts)
+        self.assertTrue(all("<untrusted_external_data>" not in ex for ex in rerank_excerpts))
+        self.assertIn("<untrusted_external_data>", curated.curated_buckets["evergreen"][0].sanitized_excerpt)
+        self.assertIsNotNone(stop_summary)
+        self.assertEqual(stop_summary["health"][0]["evidence_tier"], "source_code")
+
+        # Partial chunk failure still preserved successful chunks and used decision_model
+        self.assertEqual(curated.middleware_trace["bucket_rerank"]["mode"], "decision_model")
+        # Direct partial fallback status_summary check
+        with patch("cli.middleware.decision_client._SAFE_OPENER.open", side_effect=fake_jev_calls):
+            screened, _ = screen_items(items[:10], DecisionModelClient(disabled=True))
+            _, trace = rerank_by_buckets(batch.query_spec, screened, client)
+            self.assertEqual(trace["mode"], "decision_model")
+            self.assertIn("partial_chunk_fallback", client.status_summary().get("last_error", ""))
+
+        # conf__* IS included when hard_constraints is non-empty
+        recorded.clear()
+        with patch("cli.middleware.decision_client._SAFE_OPENER.open", side_effect=fake_jev_calls):
+            client.decide(
+                "rerank_batch",
+                {
+                    "goal": "Rust FTS",
+                    "hard_constraints": ["MIT"],
+                    "items": [{"id": "ev_ok_1", "bucket": "evergreen", "title": "tantivy", "excerpt": "MIT search"}],
+                },
+            )
+        self.assertTrue(any(k.startswith("conf__") for k in recorded[0]["questions"]))
+
+    def test_stop_router_ignores_doc_local_hit_and_cli_multi_batch_verify(self):
+        # stop_router must NOT early-stop when local hit is only official_doc (.md)
+        doc_only_buckets = {
+            "local": [
+                CuratedItem(
+                    evidence_id="ev_local_doc",
+                    bucket="local",
+                    title="README.md:10",
+                    source_url="file:///repo/README.md",
+                    rerank_score=0.95,
+                    safety_label="SAFE",
+                    channel="local_repo",
+                    evidence_tier="official_doc",
+                )
+            ],
+            "evergreen": [
+                CuratedItem(
+                    evidence_id="ev_eg_1",
+                    bucket="evergreen",
+                    title="quickwit-oss/tantivy",
+                    source_url="https://github.com/quickwit-oss/tantivy",
+                    rerank_score=0.9,
+                    safety_label="SAFE",
+                    channel="gh-evergreen",
+                    evidence_tier="source_metadata",
+                )
+            ],
+        }
+        gaps, stop_trace = decide_stop_or_dig(
+            QuerySpec(goal="search", query="search", depth="D2"),
+            doc_only_buckets,
+            DecisionModelClient(disabled=True),
+        )
+        self.assertEqual(stop_trace["decision"], "DIG_DEEPER")
+        self.assertTrue(any(g.gap_type == "pitfalls" for g in gaps))
+
+        # CLI verify --batch batch1.json batch2.json merges both batches cleanly
+        b1_path = Path(self.tmp.name) / "b1.json"
+        b2_path = Path(self.tmp.name) / "b2.json"
+        draft_path = Path(self.tmp.name) / "draft.json"
+        bad_draft_path = Path(self.tmp.name) / "bad_draft.json"
+
+        b1 = CollectBatch(
+            run_id="run_p1",
+            query_spec=QuerySpec(goal="Rust FTS", query="rust fts", depth="D2"),
+            items=[
+                EvidenceItem(
+                    evidence_id="ev_gh_evergreen_1",
+                    bucket="evergreen",
+                    channel="gh-evergreen",
+                    title="quickwit-oss/tantivy",
+                    source_url="https://github.com/quickwit-oss/tantivy",
+                    evidence_tier="official_doc",
+                    content_excerpt="Tantivy is an embedded full-text search library written in Rust with MIT license.",
+                )
+            ],
+        )
+        b2 = CollectBatch(
+            run_id="run_p2",
+            query_spec=QuerySpec(goal="Rust FTS", query="rust fts", depth="D2", selected_groups=["G4"]),
+            items=[
+                EvidenceItem(
+                    evidence_id="ev_inspect_quickwit-oss_tantivy",
+                    bucket="health",
+                    channel="gh-inspect",
+                    title="quickwit-oss/tantivy (4D inspect)",
+                    source_url="https://github.com/quickwit-oss/tantivy",
+                    evidence_tier="source_code",
+                    content_excerpt="manifest[Cargo.toml]: tantivy 0.22 MIT license active releases",
+                )
+            ],
+        )
+        b1_path.write_text(json.dumps(b1.to_dict()), encoding="utf-8")
+        b2_path.write_text(json.dumps(b2.to_dict()), encoding="utf-8")
+        draft_path.write_text(
+            json.dumps(
+                {
+                    "run_id": "run_p1",
+                    "verdict": "ADOPT",
+                    "recommended_target": "quickwit-oss/tantivy",
+                    "hard_constraint_matrix": [],
+                    "claims": [
+                        {
+                            "claim_id": "c_p1",
+                            "text": "Tantivy is an embedded full-text search library in Rust with MIT license",
+                            "evidence_id": "ev_gh_evergreen_1",
+                            "evidence_tier": "official_doc",
+                        },
+                        {
+                            "claim_id": "c_p2",
+                            "text": "Cargo.toml manifest confirms tantivy 0.22 MIT license active releases",
+                            "evidence_id": "ev_inspect_quickwit-oss_tantivy",
+                            "evidence_tier": "source_code",
+                        },
+                    ],
+                    "cost_and_exit": {},
+                    "cheapest_falsification_test": "bench",
+                    "single_next_step": "wait",
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_multi = subprocess.run(
+            [
+                sys.executable,
+                str(SCOUT_PY),
+                "verify",
+                "--batch",
+                str(b1_path),
+                str(b2_path),
+                "--draft",
+                str(draft_path),
+                "--depth",
+                "D2",
+                "--no-sidecar",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_multi.returncode, 0, r_multi.stdout + r_multi.stderr)
+        v_multi = json.loads(r_multi.stdout)
+        self.assertEqual(v_multi["gate_status"], "READY_FOR_HUMAN")
+        self.assertEqual(len(v_multi["verifications"]), 2)
+
+        # Malformed draft.json exits 1 with structured JSON error on stderr
+        bad_draft_path.write_text(json.dumps({"verdict": "ADOPT"}), encoding="utf-8")
+        r_bad = subprocess.run(
+            [
+                sys.executable,
+                str(SCOUT_PY),
+                "verify",
+                "--batch",
+                str(b1_path),
+                "--draft",
+                str(bad_draft_path),
+                "--no-sidecar",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_bad.returncode, 1)
+        err_json = json.loads(r_bad.stderr)
+        self.assertIn("Missing required draft.json field", err_json["error"])
 
 
 if __name__ == "__main__":

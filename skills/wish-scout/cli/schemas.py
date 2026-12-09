@@ -65,7 +65,7 @@ class ChannelRunMeta:
 @dataclass
 class EvidenceItem:
     evidence_id: str
-    bucket: str  # local | evergreen | nextgen | alternative | pitfalls | academic
+    bucket: str  # local | evergreen | nextgen | alternative | health | pitfalls | academic
     channel: str
     title: str
     source_url: str
@@ -190,25 +190,47 @@ class DecisionCardDraft:
     single_next_step: str
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> DecisionCardDraft:
+    def from_dict(cls, data: Any) -> DecisionCardDraft:
+        if not isinstance(data, dict):
+            raise ValueError("draft.json root must be a JSON object")
+        for req_key in ("run_id", "verdict", "recommended_target"):
+            if req_key not in data or data[req_key] is None:
+                raise ValueError(f"Missing required draft.json field: '{req_key}'")
+        for non_empty_key in ("run_id", "verdict"):
+            if not isinstance(data[req_key := non_empty_key], str) or not data[req_key].strip():
+                raise ValueError(f"Required draft.json field '{req_key}' must be a non-empty string")
+        if not isinstance(data["recommended_target"], str):
+            raise ValueError("Required draft.json field 'recommended_target' must be a string")
+
+        raw_claims = data.get("claims")
+        if raw_claims is not None and not isinstance(raw_claims, list):
+            raise ValueError("draft.json field 'claims' must be an array")
+        parsed_claims: list[ClaimItem] = []
+        for idx, c in enumerate(raw_claims or []):
+            if not isinstance(c, dict):
+                raise ValueError(f"draft.json claims[{idx}] must be a JSON object")
+            for ck in ("claim_id", "text", "evidence_id"):
+                if ck not in c or c[ck] is None or (isinstance(c[ck], str) and not c[ck].strip()):
+                    raise ValueError(f"Missing required claim field '{ck}' in claims[{idx}]")
+            parsed_claims.append(
+                ClaimItem(
+                    claim_id=str(c["claim_id"]),
+                    text=str(c["text"]),
+                    evidence_id=str(c["evidence_id"]),
+                    evidence_tier=str(c.get("evidence_tier") or "official_doc"),
+                    locator=str(c.get("locator") or ""),
+                )
+            )
+
         return cls(
             run_id=data["run_id"],
             verdict=data["verdict"],
             recommended_target=data["recommended_target"],
             hard_constraint_matrix=list(data.get("hard_constraint_matrix") or []),
-            claims=[
-                ClaimItem(
-                    claim_id=c["claim_id"],
-                    text=c["text"],
-                    evidence_id=c["evidence_id"],
-                    evidence_tier=c.get("evidence_tier", "official_doc"),
-                    locator=c.get("locator", ""),
-                )
-                for c in (data.get("claims") or [])
-            ],
+            claims=parsed_claims,
             cost_and_exit=dict(data.get("cost_and_exit") or {}),
-            cheapest_falsification_test=data.get("cheapest_falsification_test", ""),
-            single_next_step=data.get("single_next_step", ""),
+            cheapest_falsification_test=str(data.get("cheapest_falsification_test") or ""),
+            single_next_step=str(data.get("single_next_step") or ""),
         )
 
 

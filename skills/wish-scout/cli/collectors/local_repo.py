@@ -9,6 +9,8 @@ from pathlib import Path
 
 from cli.schemas import ChannelRunMeta, ChannelStatus, EvidenceItem
 
+DOC_EXTENSIONS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
+
 
 def _extract_safe_tokens(query: str) -> list[str]:
     raw_tokens = [t.strip() for t in query.split() if t.strip()]
@@ -46,6 +48,18 @@ def _search_tree(
             "!.git/**",
             "--glob",
             "!.scout/**",
+            "--glob",
+            "!*.lock",
+            "--glob",
+            "!package-lock.json",
+            "--glob",
+            "!*.min.*",
+            "--glob",
+            "!node_modules/**",
+            "--glob",
+            "!dist/**",
+            "--glob",
+            "!build/**",
             "--",
             escaped_pattern,
             str(root),
@@ -69,8 +83,9 @@ def _search_tree(
         return ChannelRunMeta(channel, "G0", ChannelStatus.UNAVAILABLE.value, note=f"{tool_name} failed: {err}"), []
 
     lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
-    items: list[EvidenceItem] = []
-    for idx, line in enumerate(lines[:max_hits], start=1):
+    lower_tokens = [t.lower() for t in tokens]
+    candidates: list[tuple[int, int, Path, str, str, str]] = []
+    for line in lines[:500]:
         parts = line.split(":", 2)
         raw_loc = parts[0] if parts else str(root)
         loc_path = Path(raw_loc)
@@ -78,6 +93,14 @@ def _search_tree(
             loc_path = root / loc_path
         line_no = parts[1] if len(parts) >= 2 else ""
         snippet = parts[2].strip() if len(parts) == 3 else line
+        is_doc = loc_path.suffix.lower() in DOC_EXTENSIONS
+        hay = f"{loc_path.name} {snippet}".lower()
+        distinct_hits = sum(1 for tok in lower_tokens if tok in hay)
+        candidates.append((0 if is_doc else 1, distinct_hits, loc_path, line_no, snippet, "official_doc" if is_doc else "source_code"))
+
+    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    items: list[EvidenceItem] = []
+    for idx, (_is_code, distinct_hits, loc_path, line_no, snippet, tier) in enumerate(candidates[:max_hits], start=1):
         items.append(
             EvidenceItem(
                 evidence_id=f"{id_prefix}_{idx}",
@@ -85,8 +108,8 @@ def _search_tree(
                 channel=channel,
                 title=f"{loc_path.name}:{line_no}" if line_no else loc_path.name,
                 source_url=f"file://{loc_path}",
-                evidence_tier="source_code",
-                metrics={"line": line_no, "tool": tool_name},
+                evidence_tier=tier,
+                metrics={"line": line_no, "tool": tool_name, "matched_tokens": distinct_hits},
                 content_excerpt=snippet[:excerpt_limit],
             )
         )

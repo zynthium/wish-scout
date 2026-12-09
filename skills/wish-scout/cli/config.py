@@ -13,6 +13,7 @@ from typing import Any
 VALID_PROTOCOLS = ("typesafe", "openai", "anthropic", "custom")
 DEFAULT_TYPESAFE_API_BASE = "https://api.typesafe.ai/v1"
 DEFAULT_TYPESAFE_MODEL = "jev-latest"
+DEFAULT_SIDECAR_TIMEOUT = 15.0
 
 
 @dataclass
@@ -21,7 +22,7 @@ class SidecarConfig:
     api_base: str = ""
     api_key: str = ""
     model: str = ""
-    timeout: float = 8.0
+    timeout: float = DEFAULT_SIDECAR_TIMEOUT
     source: str = "unconfigured"
     config_path: str = ""
 
@@ -83,7 +84,7 @@ def validate_sidecar_fields(
     protocol: str,
     api_base: str = "",
     model: str = "",
-    timeout: float = 8.0,
+    timeout: float = DEFAULT_SIDECAR_TIMEOUT,
 ) -> tuple[str, str, str, float]:
     proto = (protocol or "").strip().lower()
     if proto not in VALID_PROTOCOLS:
@@ -148,17 +149,17 @@ def load_sidecar_config(config_path: str | Path | None = None) -> SidecarConfig:
 
     env_used = any([env_protocol, env_api_base, env_scout_key, apply_typesafe_key, env_model, env_timeout])
 
-    timeout = 8.0
+    timeout = DEFAULT_SIDECAR_TIMEOUT
     if env_timeout:
         try:
             timeout = float(env_timeout)
         except ValueError:
-            timeout = 8.0
+            timeout = DEFAULT_SIDECAR_TIMEOUT
     elif file_data.get("timeout") is not None:
         try:
             timeout = float(file_data["timeout"])
         except (TypeError, ValueError):
-            timeout = 8.0
+            timeout = DEFAULT_SIDECAR_TIMEOUT
 
     if protocol == "typesafe":
         if not api_base:
@@ -204,7 +205,7 @@ def save_sidecar_config(
     api_base: str = "",
     api_key: str = "",
     model: str = "",
-    timeout: float = 8.0,
+    timeout: float = DEFAULT_SIDECAR_TIMEOUT,
     config_path: str | Path | None = None,
 ) -> Path:
     proto, base, mdl, t_val = validate_sidecar_fields(protocol, api_base, model=model, timeout=timeout)

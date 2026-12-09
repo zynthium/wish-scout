@@ -23,9 +23,14 @@
    - **`G4` 社区排雷与供应链体检（`verify` / `D2–D3`）**：多仓 `gh-pitfalls`（`--pitfall-state all|open|closed`）、按候选名并发且自动加负面词/去引文的 `hn-pitfalls`、`gh-inspect`（四维健康度与根清单）、多包 `deps`（`deps.dev v3 + ecosyste.ms + OSV.dev`）、`scorecard`、`eol`。
    - **`G5` 文档与学术预印本**：`arxiv`（`discover`，长词零命中自动放宽）、`context7` v2（`verify`，独立 `docs` 桶，可选 `CONTEXT7_API_KEY`）。
    - **按需扩展配方层（[`skills/wish-scout/references/channel-recipes.md`](skills/wish-scout/references/channel-recipes.md)）**：付费搜索/读页（`Exa`/`Tavily`/`Brave`/`Jina Reader`/`Firecrawl`，同槽位互斥）、容器/系统包源（`Docker Hub`/`GHCR`/`Homebrew`/`Winget`）、`/llms.txt`、`DeepWiki MCP`、`Grep.app MCP`、平替雷达（`OpenAlternative`/`CNCF Landscape`/`ThoughtWorks Tech Radar`/`Star History`/`Product Hunt`/`AIToolnet`）、论坛（`Reddit`/`V2EX`/工程博客）、榜单评测（`SWE-bench`/`LMArena`/`Artificial Analysis`/`TechEmpower`/`ClickBench`）与官方标准（`IETF RFC`/`W3C`/`TC39`/`PEP`/`Rust RFCs`/`OpenAPI`/`MCP`/`agentskills.io`）。
-3. **动态路由、API Key 前置门禁与犹豫区确认**：`plan` / `preflight` 基于多标签 `--signals` 仅检查本轮命中渠道的凭据（`Tier A` 必填 Key / `Tier B` 私有授权 / `Tier C` 可选提额）与最多 4 个 `borderline_channels` 犹豫区渠道，单卡合并询问“配置 / 本次放弃 / 永久放弃（`channel-prefs --disable`）”；`D1` 不因未配侧车阻塞。
-4. **广度优先前置降噪与子智能体隔离**：内置渠道级 L0 清洗、CJK 2-gram 分词、跨渠道实体去重、Okapi **BM25 + RRF + MMR** 多样性重排与 `--format compact` 单行索引输出（配合 `inspect` 单条深读与 `ingest-external` 外部证据清洗入批）；`SKILL.md` 提供宿主无关的子智能体隔离与模型分级编排约定。
-5. **可插拔多协议侧车与五路决策卡**（首选 **`typesafe` Jev System One**，兼容 `openai` / `anthropic` / `custom`）：执行 P0 防注入隔离、分桶重排、早停缺口路由与论断/硬约束矩阵核验；严格披露六态并在输出 `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` 后停等人工拍板。
+3. **动态路由、内置优先顺序与静默私有源门禁**：
+   - 遵循**标准库/内置能力 → 当前仓 `local_repo`（及经本轮授权的自有私有知识库 / 仓内 `.scout/`）→ 宿主自带搜索（`--host-search`）、已挂载 MCP（`--configured-mcp`）与 CLI 零 Key 渠道 → 有缺口再启用需 Key 外部配方**的顺序。
+   - `plan` / `preflight`（已配侧车时自动通过 `signal_route` 校准信号与犹豫区）在 **全深度（`D1/D2/D3`）** 开跑前统一单卡合并提示：未配置侧车（除非已设 `channel-prefs --skip-sidecar-prompt`）、缺失 API Key（`Tier A`）、私有源授权（`Tier B`——**仅**在已有上下文、环境变量、已挂载知识库/笔记 MCP 或仓内非空 `.scout/` 显示存在时才提示，绝不假定所有用户均有自建知识库或扫描仓外磁盘）以及最多 4 个 `borderline_channels` 犹豫区渠道。
+4. **广度优先前置降噪、全链路 Compact 与扁平 Hub-and-Leaf 编排**：
+   - 内置渠道级 L0 清洗、CJK 2-gram 分词、跨渠道实体去重、Okapi **BM25 + RRF + MMR** 多样性重排、`D1` 轻量发现桶配额与 `D2/D3` 显式 `discover` 阶段 `stop_router` 短路。
+   - `plan`、`preflight`、`collect`、`replay`、`inspect`（支持 `--fields`）、`ingest-external`、`verify`（附合并六态渠道披露）与 `draft-init` 均支持 `--format compact`（支持环境变量 `SCOUT_DEFAULT_FORMAT=compact` 及 `recipe --sections <编号...>` 局部拉取配方；完整 JSON 保留在临时归档）。
+   - `SKILL.md` 采用**扁平 Hub-and-Leaf（方案 B）**：主模型负责蒸馏、shortlist 筛选与最终裁决；极速廉价档只读 Leaf Worker 承接外部 MCP/网页抓取（直接写 `ext.json` 并执行 `ingest-external`）、既定参数补采与 `D3` 清单核对（受 ≤20 行微任务单与禁止下放项约束）；`D3` 核心源码审计交由中档编码档并行执行。
+5. **可插拔多协议侧车与五路决策卡**（首选 **`typesafe` Jev System One**，兼容 `openai` / `anthropic` / `custom`；兼容协议请选用非推理/关闭长思考 CoT 的小模型）：支持可选 `signal_route`、正则前置过滤的 P0 防注入隔离、分桶重排、`verify` 阶段 `pitfall_triage`（`BLOCKER / WORKAROUND / STALE_OR_FIXED / QUESTION`）、早停缺口路由与论断/硬约束矩阵核验，并在三种协议下均累计 `usage` token；严格披露六态并在输出 `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` 后停等人工拍板。
 
 ---
 
@@ -59,8 +64,9 @@ printf '%s' "$TYPESAFE_API_KEY" | python3 skills/wish-scout/cli/scout.py sidecar
   --api-key-stdin \
   --test
 
-# 查看路由规划、凭据预检或永久关闭不需要的 Key 渠道
-python3 skills/wish-scout/cli/scout.py plan --goal "MCP search" --query "mcp search" --intent ai_agent --depth D2 --host-search
+# 紧凑规划、局部拉取配方、生成草稿骨架或永久关闭不需要的 Key 渠道
+python3 skills/wish-scout/cli/scout.py plan --format compact --goal "MCP search" --query "mcp search" --intent ai_agent --depth D2 --host-search
+python3 skills/wish-scout/cli/scout.py recipe --sections 1 9
 python3 skills/wish-scout/cli/scout.py channel-prefs --disable product-hunt tavily
 ```
 

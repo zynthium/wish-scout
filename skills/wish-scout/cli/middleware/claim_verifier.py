@@ -1,6 +1,7 @@
 """[P1] Depth-Aware Decision Card Claim-vs-Raw-Evidence Verifier."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -68,6 +69,28 @@ STOP_AND_NEG_TOKENS = {
 }
 
 
+_VERIFY_SKIP_METRICS = {"via_channels", "corroboration_count", "similar_collapsed", "safety_label", "gray_zone", "triage"}
+
+
+def _compact_metrics_for_verify(metrics: dict[str, Any] | None, max_chars: int = 360) -> str:
+    if not metrics:
+        return ""
+    compact: dict[str, Any] = {}
+    for k, v in metrics.items():
+        if k in _VERIFY_SKIP_METRICS or v in (None, "", [], {}):
+            continue
+        if isinstance(v, list):
+            compact[k] = [str(x)[:40] for x in v[:5]]
+        elif isinstance(v, str):
+            compact[k] = v[:80]
+        else:
+            compact[k] = v
+    if not compact:
+        return ""
+    raw = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    return raw[:max_chars]
+
+
 def _tokenize(text: str) -> set[str]:
     return _shared_tokenize_set(text, drop_stopwords=False)
 
@@ -122,7 +145,8 @@ def verify_decision_card(
     for claim in draft.claims:
         ev = evidence_map.get(claim.evidence_id)
         if ev is not None:
-            ev_text = f"{ev.title} {ev.version_or_commit} {ev.metrics} {ev.content_excerpt}"
+            m_str = _compact_metrics_for_verify(ev.metrics, max_chars=360)
+            ev_text = f"{ev.title} {ev.version_or_commit} {m_str} {(ev.content_excerpt or '')[:2000]}".strip()
             batch_claims.append({"claim_id": claim.claim_id, "claim": claim.text, "evidence": ev_text})
 
     if batch_claims and client.enabled:
@@ -149,7 +173,8 @@ def verify_decision_card(
             blocked.append(claim.claim_id)
             continue
 
-        evidence_text = f"{ev.title} {ev.version_or_commit} {ev.metrics} {ev.content_excerpt}"
+        m_str_fb = _compact_metrics_for_verify(ev.metrics, max_chars=600)
+        evidence_text = f"{ev.title} {ev.version_or_commit} {m_str_fb} {ev.content_excerpt}".strip()
         m_entry = model_results.get(claim.claim_id)
 
         if m_entry and m_entry.get("label") in (

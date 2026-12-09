@@ -11,7 +11,7 @@
 | `anthropic` | `{api_base}/v1/messages`（若已以 `/v1` 结尾则拼 `/messages`，`/messages` 则原样） | `x-api-key: <api_key>` + `anthropic-version: 2023-06-01` | `protocol`, `api_base`, `model` |
 | `custom` | 直接 `POST {api_base}` | `Authorization: Bearer <api_key>`（可选），发送 `{"task", "payload"}` | `protocol`, `api_base` |
 
-**端点安全边界**：远程端点强制要求 `https://`（仅 `localhost` / `127.0.0.1` / `::1` 等回环地址允许 `http://`），禁止在 URL 中嵌入凭据，跨源重定向自动剥离认证头并阻止 HTTPS→HTTP 降级。
+**端点与模型选型边界**：远程端点强制要求 `https://`（仅 `localhost` / `127.0.0.1` / `::1` 等回环地址允许 `http://`），禁止在 URL 中嵌入凭据，跨源重定向自动剥离认证头并阻止 HTTPS→HTTP 降级。若采用 `openai` / `anthropic` 协议，**务必选用非推理或已关闭长思考（CoT）的小模型**（勿配置带隐藏长 CoT 的推理模型，否则分块请求会悄悄消耗大量 thinking tokens 并易触发 `15.0s` 超时降级）。`typesafe` / `openai` / `anthropic` 三种协议均已使用紧凑 JSON 序列化并累计 `usage` token 统计。
 
 ## 2. 配置方式（优先使用安全方式，绝不在 CLI/报告中泄露明文 Key）
 
@@ -63,8 +63,10 @@ python3 <skill-dir>/cli/scout.py sidecar-configure --clear
 
 - **`typesafe` 协议**：
   1. `ping` -> 单题 `noul`（`is_health_check`）连通性探针。
-  2. `safety_screen_batch` -> 仅对**外网**条目执行 5 条分块 `choice`（`SAFE | SUSPICIOUS_STRIPPED | INJECTION`）；`local_repo`/`private_kb` 不外发检测。
-  3. `rerank_batch` -> 按桶预筛后（每桶送检上限 `max(quota*2, 8)`，`private_kb` 不外发非回环侧车）5 条分块双 `noul`（`rel__<slug>` + `conf__<slug>`，若 `hard_constraints` 为空则自动省略 `conf__*` 省一半用量），校准得分 `rel * (1 - 0.5 * conf)`，并线程安全累计 `usage` token/cost。
-  4. `stop_router` -> 4 题并行 `noul`（`sufficient` / `need_pitfalls` / `need_supply_chain` / `need_source_code`，输入携带 `evidence_tier`）。
-  5. `claim_verify_batch` -> 5 条分块 `choice`（`SUPPORTED | CONTRADICTED | UNMENTIONED`）。
-- **`openai` / `anthropic` / `custom` 协议**：发送/返回对应 JSON 契约（`results` / `scores` / `decision`+`named_gaps` / `verifications`）；`openai`/`anthropic` 超过 15 条自动分块并发，单块异常仅局部降级并保留已成功分块结果，不丢弃整阶段输出。
+  2. `signal_route` -> `plan` 未传显式 `--signals` 时对候选发现信号并发打 `noul` 分（尊重否定词；`>=0.70` 核心 / `0.40–0.70` 犹豫区 / `<0.40` 跳过）。
+  3. `safety_screen_batch` -> 先执行确定性正则硬拦截与 L0 模板剥离，再仅对存活**外网**条目执行 5 条分块 `choice`（`SAFE | SUSPICIOUS_STRIPPED | INJECTION`）；`local_repo`/`private_kb` 不外发检测。
+  4. `rerank_batch` -> 按桶预筛后（每桶送检上限 `max(quota*2, 8)`，`discover` 阶段摘录上限收紧至 500 字符，`private_kb` 不外发非回环侧车）5 条分块双 `noul`（`rel__<slug>` + `conf__<slug>`，若 `hard_constraints` 为空则省略 `conf__*`），校准得分 `rel * (1 - 0.5 * conf)`。
+  5. `pitfall_triage` -> 仅在 `--phase verify` 且 `pitfalls` 非空时执行 5 条分块 `choice`（`BLOCKER | WORKAROUND | STALE_OR_FIXED | QUESTION`）；`compact` 输出置顶前两类并折叠后两类（保留 ID 供 `inspect`）。
+  6. `stop_router` -> 4 题并行 `noul`（`sufficient` / `need_pitfalls` / `need_supply_chain` / `need_source_code`）；`D1` 及显式 `D2/D3` `--phase discover`（无高分本地源码命中时）确定性短路，不发冗余请求。
+  7. `claim_verify_batch` -> 5 条分块 `choice`（`SUPPORTED | CONTRADICTED | UNMENTIONED`），对 `metrics` 做紧凑裁剪避免超长分片。
+- **`openai` / `anthropic` / `custom` 协议**：发送/返回对应 JSON 契约（`results` / `scores` / `decision`+`named_gaps` / `verifications`）；`openai`/`anthropic` 超过 15 条自动分块并发（含 `pitfall_triage`），单块异常仅局部降级并保留已成功分块结果。

@@ -27,6 +27,17 @@ DEFAULT_BUCKET_QUOTAS = {
     "academic": 4,
 }
 
+D1_DISCOVER_BUCKET_QUOTAS = {
+    "local": 3,
+    "evergreen": 4,
+    "nextgen": 4,
+    "alternative": 3,
+    "docs": 2,
+    "health": 2,
+    "pitfalls": 2,
+    "academic": 3,
+}
+
 DISCOVER_BUCKET_QUOTAS = {
     "local": 4,
     "evergreen": 8,
@@ -62,9 +73,11 @@ _MIN_DISCOVERY_SCORE = 0.08
 _MMR_LAMBDA = 0.72
 
 
-def quotas_for_phase(phase: str) -> dict[str, int]:
+def quotas_for_phase(phase: str, depth: str = "D2") -> dict[str, int]:
     p = (phase or "auto").strip().lower()
     if p == "discover":
+        if (depth or "").strip().upper() == "D1":
+            return dict(D1_DISCOVER_BUCKET_QUOTAS)
         return dict(DISCOVER_BUCKET_QUOTAS)
     if p == "verify":
         return dict(VERIFY_BUCKET_QUOTAS)
@@ -273,9 +286,11 @@ def rerank_by_buckets(
     excerpt_limit: int = 1200,
     min_discovery_score: float = _MIN_DISCOVERY_SCORE,
 ) -> tuple[dict[str, list[CuratedItem]], dict[str, Any]]:
-    bucket_quotas = quotas or quotas_for_phase(spec.phase)
+    bucket_quotas = quotas or quotas_for_phase(spec.phase, spec.depth)
     records = _deduplicate_screened(screened, query=spec.query, excerpt_limit=excerpt_limit)
     lex_by_id = _compute_bm25_rrf_scores(spec, records)
+    phase_norm = (spec.phase or "auto").strip().lower()
+    sidecar_exc_cap = 500 if phase_norm == "discover" else excerpt_limit
 
     sidecar_host = urllib.parse.urlsplit(client.config.api_base).hostname or ""
     allow_private = is_loopback_host(sidecar_host)
@@ -301,7 +316,7 @@ def rerank_by_buckets(
                     "id": item.evidence_id,
                     "bucket": item.bucket,
                     "title": item.title,
-                    "excerpt": rec["clean_excerpt"],
+                    "excerpt": rec["clean_excerpt"][:sidecar_exc_cap],
                 }
             )
 
@@ -385,3 +400,43 @@ def rerank_by_buckets(
         "kept_count": kept_count,
         "bucket_counts": {k: len(v) for k, v in buckets.items()},
     }
+
+
+_TRIAGE_ORDER = {"BLOCKER": 0, "WORKAROUND": 1, "STALE_OR_FIXED": 2, "QUESTION": 3}
+
+
+def triage_pitfalls(
+    buckets: dict[str, list[CuratedItem]],
+    client: DecisionModelClient,
+) -> dict[str, Any]:
+    """Classify curated verify-phase pitfall items into severity/freshness buckets via sidecar."""
+    entries = buckets.get("pitfalls") or []
+    if not entries or not client.enabled:
+        return {"mode": "skipped", "input_count": len(entries)}
+    payload_items = [
+        {
+            "id": it.evidence_id,
+            "channel": it.channel,
+            "title": it.title,
+            "state": str((it.metrics or {}).get("state") or ""),
+            "excerpt": _strip_untrusted_wrapper(it.sanitized_excerpt)[:500],
+        }
+        for it in entries
+    ]
+    resp = client.decide("pitfall_triage", {"items": payload_items})
+    raw_results = resp.get("results") if isinstance(resp, dict) else None
+    if not isinstance(raw_results, list):
+        return {"mode": "fallback_untriaged", "input_count": len(entries)}
+    by_id = {
+        str(r["id"]): str(r["label"])
+        for r in raw_results
+        if isinstance(r, dict) and r.get("id") and r.get("label") in _TRIAGE_ORDER
+    }
+    counts: dict[str, int] = {}
+    for it in entries:
+        lbl = by_id.get(it.evidence_id)
+        if lbl:
+            it.metrics["triage"] = lbl
+            counts[lbl] = counts.get(lbl, 0) + 1
+    entries.sort(key=lambda x: (_TRIAGE_ORDER.get(str((x.metrics or {}).get("triage") or ""), 1), -x.rerank_score))
+    return {"mode": "decision_model", "input_count": len(entries), "labeled_count": len(by_id), "counts": counts}

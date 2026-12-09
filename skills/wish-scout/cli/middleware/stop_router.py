@@ -21,6 +21,33 @@ def decide_stop_or_dig(
             "note": "short_circuited_by_depth_D1",
         }
 
+    # In explicit D2/D3 discover phase, G4 verify channels are intentionally deferred; skip redundant sidecar RTT
+    if (spec.phase or "auto").strip().lower() == "discover" and spec.depth in (DepthLevel.D2.value, DepthLevel.D3.value):
+        local_hits = curated_buckets.get("local", [])
+        if local_hits and local_hits[0].evidence_tier == "source_code" and local_hits[0].rerank_score >= 0.80:
+            return [], {
+                "mode": "phase_policy_discover_shortcircuit",
+                "decision": StopDecision.STOP_SUFFICIENT.value,
+                "confidence": 0.85,
+                "note": "Strong local source-code match found in discover phase; eligible for early exit.",
+            }
+        top_ids = [
+            i.evidence_id
+            for b in ("evergreen", "nextgen", "alternative")
+            for i in curated_buckets.get(b, [])[:2]
+        ]
+        gaps = (
+            [NamedGap("pitfalls", top_ids[:3], "G4 verify channels deferred in discover phase; proceed to targeted --phase verify")]
+            if top_ids
+            else []
+        )
+        return gaps, {
+            "mode": "phase_policy_discover_shortcircuit",
+            "decision": StopDecision.DIG_DEEPER.value if gaps else StopDecision.STOP_SUFFICIENT.value,
+            "confidence": 0.9,
+            "note": "skipped sidecar stop_router in explicit discover phase",
+        }
+
     if client.enabled:
         payload = {
             "goal": spec.goal,

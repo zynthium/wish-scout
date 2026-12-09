@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -57,7 +58,15 @@ from cli.config import (
 )
 from cli.middleware.claim_verifier import verify_decision_card
 from cli.middleware.decision_client import DecisionModelClient
-from cli.middleware.formatting import format_curated_compact
+from cli.middleware.formatting import (
+    format_channel_states_lines,
+    format_curated_compact,
+    format_ingest_compact,
+    format_inspect_compact,
+    format_plan_compact,
+    format_preflight_compact,
+    format_verify_compact,
+)
 from cli.middleware.pipeline import run_curation_pipeline
 from cli.middleware.safety_screen import screen_items
 from cli.middleware.text_utils import clean_excerpt
@@ -108,6 +117,37 @@ EOL_PRODUCT_ALIASES: dict[str, str] = {
 
 _VALID_TIERS = {"source_code", "runtime_test", "official_doc", "community_report", "source_metadata"}
 _VALID_BUCKETS = {"local", "evergreen", "nextgen", "alternative", "docs", "health", "pitfalls", "academic"}
+
+
+def _resolve_output_format(explicit: str) -> str:
+    val = (explicit or "").strip().lower()
+    if val in ("json", "compact"):
+        return val
+    env_val = os.environ.get("SCOUT_DEFAULT_FORMAT", "json").strip().lower()
+    return env_val if env_val in ("json", "compact") else "json"
+
+
+def _has_nonempty_scout_dir(repo_path: str) -> bool:
+    """Check strictly inside --repo-path/.scout for existing history entries (never scan outside repo)."""
+    try:
+        scout_dir = Path(repo_path).expanduser() / ".scout"
+        return scout_dir.is_dir() and any(scout_dir.iterdir())
+    except OSError:
+        return False
+
+
+def _channel_meta_dicts(channels: list[ChannelRunMeta]) -> list[dict[str, Any]]:
+    return [
+        {
+            "channel": c.channel,
+            "group": c.group,
+            "status": c.status,
+            "total_fetched": c.total_fetched,
+            "returned": c.returned_count,
+            "note": c.note,
+        }
+        for c in channels
+    ]
 
 
 def _normalize_lobsters_tag(stack: list[str]) -> str:
@@ -479,8 +519,15 @@ def cmd_collect(args: argparse.Namespace) -> int:
     )
     archive_json(run_id, "curated_evidence", curated.to_dict())
 
-    if args.format == "compact":
-        print(format_curated_compact(curated, phase=args.phase))
+    if _resolve_output_format(args.format) == "compact":
+        print(
+            format_curated_compact(
+                curated,
+                phase=args.phase,
+                show_disabled=bool(args.show_disabled),
+                max_chars=int(args.max_stdout_chars or 0),
+            )
+        )
     else:
         print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
     return 0
@@ -488,6 +535,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
 
 def cmd_plan(args: argparse.Namespace) -> int:
     prefs = load_channel_preferences()
+    sidecar_st = get_sidecar_status()
+    client = DecisionModelClient(disabled=bool(args.no_sidecar) or not sidecar_st.get("configured"))
     plan = plan_channels(
         intent=args.intent,
         tech_stack=args.stack or [],
@@ -497,13 +546,18 @@ def cmd_plan(args: argparse.Namespace) -> int:
         signals=args.signals or None,
         enable_private=args.enable_private,
         prefs=prefs,
-        sidecar_status=get_sidecar_status(),
+        sidecar_status=sidecar_st,
         has_gh_token=has_github_token(),
         host_has_search=bool(args.host_search),
         configured_mcp=args.configured_mcp or None,
         extra_recipe_channels=args.recipe_channels or None,
+        client=client if client.enabled else None,
+        has_local_scout_history=_has_nonempty_scout_dir(args.repo_path),
     )
-    print(json.dumps(plan, ensure_ascii=False, indent=2))
+    if _resolve_output_format(args.format) == "compact":
+        print(format_plan_compact(plan))
+    else:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -523,8 +577,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         host_has_search=bool(args.host_search),
         configured_mcp=args.configured_mcp or None,
         extra_recipe_channels=args.recipe_channels or None,
+        client=None,
+        has_local_scout_history=_has_nonempty_scout_dir(args.repo_path),
     )
-    print(json.dumps(plan["preflight"], ensure_ascii=False, indent=2))
+    if _resolve_output_format(args.format) == "compact":
+        print(format_preflight_compact(plan["preflight"]))
+    else:
+        print(json.dumps(plan["preflight"], ensure_ascii=False, indent=2))
     return 0
 
 
@@ -582,7 +641,10 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 "content_excerpt": excerpt,
             }
         )
-    print(json.dumps({"items": found, "missing_ids": missing}, ensure_ascii=False, indent=2))
+    if _resolve_output_format(args.format) == "compact":
+        print(format_inspect_compact(found, missing, fields=args.fields))
+    else:
+        print(json.dumps({"items": found, "missing_ids": missing}, ensure_ascii=False, indent=2))
     return 0 if found or not missing else 1
 
 
@@ -662,20 +724,18 @@ def cmd_ingest_external(args: argparse.Namespace) -> int:
 
     out_name = f"collect_batch_ext_{uuid.uuid4().hex[:6]}"
     merged_path, sha = archive_json(base_batch.run_id, out_name, base_batch.to_dict())
-    print(
-        json.dumps(
-            {
-                "run_id": base_batch.run_id,
-                "merged_batch_path": merged_path,
-                "sha256": sha,
-                "added_count": len(added_ids),
-                "added_evidence_ids": added_ids,
-                "safety_screen": safety_trace,
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    result_payload = {
+        "run_id": base_batch.run_id,
+        "merged_batch_path": merged_path,
+        "sha256": sha,
+        "added_count": len(added_ids),
+        "added_evidence_ids": added_ids,
+        "safety_screen": safety_trace,
+    }
+    if _resolve_output_format(args.format) == "compact":
+        print(format_ingest_compact(result_payload))
+    else:
+        print(json.dumps(result_payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -685,8 +745,15 @@ def cmd_replay(args: argparse.Namespace) -> int:
         batch.query_spec.depth = args.depth
     client = DecisionModelClient(disabled=args.no_sidecar)
     curated = run_curation_pipeline(batch, client, archive_paths={"collect_batch": str(Path(args.batch).resolve())})
-    if args.format == "compact":
-        print(format_curated_compact(curated, phase=batch.query_spec.phase))
+    if _resolve_output_format(args.format) == "compact":
+        print(
+            format_curated_compact(
+                curated,
+                phase=batch.query_spec.phase,
+                show_disabled=bool(args.show_disabled),
+                max_chars=int(args.max_stdout_chars or 0),
+            )
+        )
     else:
         print(json.dumps(curated.to_dict(), ensure_ascii=False, indent=2))
     return 0
@@ -752,8 +819,121 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
     client = DecisionModelClient(disabled=args.no_sidecar)
     verified = verify_decision_card(batch, draft, client, depth=args.depth or None)
-    print(json.dumps(verified.to_dict(), ensure_ascii=False, indent=2))
+    if _resolve_output_format(args.format) == "compact":
+        print(format_verify_compact(verified.to_dict(), _channel_meta_dicts(batch.channels)))
+    else:
+        print(json.dumps(verified.to_dict(), ensure_ascii=False, indent=2))
     return 0 if verified.gate_status == "READY_FOR_HUMAN" else 2
+
+
+def cmd_draft_init(args: argparse.Namespace) -> int:
+    """Write a schema-valid draft.json skeleton pre-populated with run_id and list available evidence IDs."""
+    try:
+        batch = _load_merged_batches(list(args.batch))
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    first_id = batch.items[0].evidence_id if batch.items else "ev_replace_me"
+    first_tier = batch.items[0].evidence_tier if batch.items else "official_doc"
+    skeleton = {
+        "run_id": batch.run_id,
+        "verdict": args.verdict,
+        "recommended_target": args.target or (batch.items[0].title if batch.items else "<target>"),
+        "hard_constraint_matrix": [
+            {"constraint": c, "status": "UNVERIFIED", "evidence_id": ""}
+            for c in (batch.query_spec.hard_constraints or [])
+        ],
+        "claims": [
+            {
+                "claim_id": "c_1",
+                "text": "<replace with concrete claim backed by evidence_id>",
+                "evidence_id": first_id,
+                "evidence_tier": first_tier,
+            }
+        ],
+        "cost_and_exit": {
+            "adoption_cost": "",
+            "maintenance_risk": "",
+            "exit_condition": "",
+        },
+        "cheapest_falsification_test": "",
+        "single_next_step": "",
+    }
+    out_path = Path(args.out).expanduser()
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(skeleton, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(json.dumps({"error": f"Failed to write draft skeleton: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    ev_index = [
+        {"id": it.evidence_id, "channel": it.channel, "tier": it.evidence_tier, "title": it.title[:48]}
+        for it in batch.items
+    ]
+    ch_summary = _channel_meta_dicts(batch.channels)
+    if _resolve_output_format(args.format) == "compact":
+        lines = [f"DRAFT_INIT: path={out_path} run_id={batch.run_id} items={len(batch.items)}"]
+        lines.extend(format_channel_states_lines(ch_summary, fold_disabled=False))
+        shown = ev_index[:30]
+        if shown:
+            lines.append("EVIDENCE_IDS: " + "; ".join(f"{e['id']}({e['channel']},{e['tier']}:{e['title']})" for e in shown))
+        if len(ev_index) > 30:
+            lines.append(f"... +{len(ev_index) - 30} more IDs in merged batch")
+        print("\n".join(lines))
+    else:
+        print(
+            json.dumps(
+                {"draft_path": str(out_path), "run_id": batch.run_id, "item_count": len(batch.items), "evidence_ids": ev_index, "channels": ch_summary},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    return 0
+
+
+def cmd_recipe(args: argparse.Namespace) -> int:
+    """Print selected numbered sections (or a compact TOC) from references/channel-recipes.md."""
+    recipes_file = PROJECT_ROOT / "references" / "channel-recipes.md"
+    if not recipes_file.is_file():
+        print(json.dumps({"error": f"Missing recipe file: {recipes_file}"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    raw_lines = recipes_file.read_text(encoding="utf-8").splitlines()
+    sections: dict[str, tuple[str, int, int]] = {}
+    ordered_keys: list[str] = []
+    starts: list[tuple[str, str, int]] = []
+    for idx, line in enumerate(raw_lines, start=1):
+        m = re.match(r"^##\s+(\d+)\.\s+(.+?)\s*$", line)
+        if m:
+            starts.append((m.group(1), m.group(2), idx))
+    for pos, (num, title, start_ln) in enumerate(starts):
+        end_ln = starts[pos + 1][2] - 1 if pos + 1 < len(starts) else len(raw_lines)
+        while end_ln > start_ln and not raw_lines[end_ln - 1].strip():
+            end_ln -= 1
+        sections[num] = (f"{num}. {title}", start_ln, end_ln)
+        ordered_keys.append(num)
+
+    req = [str(s).strip().lstrip("§") for s in (args.sections or []) if str(s).strip()]
+    if not req:
+        print("\n".join(f"§{k}: {sections[k][0]} (L{sections[k][1]}-L{sections[k][2]})" for k in ordered_keys))
+        return 0
+    unknown = [k for k in req if k not in sections]
+    if unknown:
+        print(
+            json.dumps({"error": f"Unknown recipe section(s): {', '.join(unknown)}", "available": ordered_keys}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1
+    chunks: list[str] = []
+    seen: set[str] = set()
+    for k in req:
+        if k in seen:
+            continue
+        seen.add(k)
+        _heading, s_ln, e_ln = sections[k]
+        chunks.append("\n".join(raw_lines[s_ln - 1 : e_ln]))
+    print("\n\n".join(chunks))
+    return 0
 
 
 def cmd_list_channels(args: argparse.Namespace) -> int:
@@ -839,9 +1019,12 @@ def _add_plan_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--stack", nargs="*", default=[])
     p.add_argument("--signals", nargs="*", default=[], choices=list(VALID_SIGNALS))
     p.add_argument("--enable-private", action="store_true")
+    p.add_argument("--repo-path", default=".")
     p.add_argument("--host-search", action="store_true")
     p.add_argument("--configured-mcp", nargs="*", default=[])
     p.add_argument("--recipe-channels", nargs="*", default=[])
+    p.add_argument("--format", default="", choices=["", "json", "compact"])
+    p.add_argument("--no-sidecar", action="store_true")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -855,7 +1038,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_col.add_argument("--signals", nargs="*", default=[], choices=list(VALID_SIGNALS))
     p_col.add_argument("--phase", default="auto", choices=["auto", "discover", "verify"])
     p_col.add_argument("--depth", default="D2", choices=["D1", "D2", "D3"])
-    p_col.add_argument("--format", default="json", choices=["json", "compact"])
+    p_col.add_argument("--format", default="", choices=["", "json", "compact"])
+    p_col.add_argument("--show-disabled", action="store_true")
+    p_col.add_argument("--max-stdout-chars", type=int, default=0)
     p_col.add_argument("--stack", nargs="*", default=[])
     p_col.add_argument("--constraints", nargs="*", default=[])
     p_col.add_argument("--include-groups", nargs="*", default=None)
@@ -908,6 +1093,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--batch", nargs="+", required=True)
     p_ins.add_argument("--ids", nargs="+", required=True)
     p_ins.add_argument("--max-chars", type=int, default=4000)
+    p_ins.add_argument("--fields", default="all", choices=["all", "excerpt", "metrics"])
+    p_ins.add_argument("--format", default="", choices=["", "json", "compact"])
     p_ins.set_defaults(func=cmd_inspect)
 
     p_ing = sub.add_parser("ingest-external", help="Screen and merge MCP/web/sub-agent evidence into a batch for verify")
@@ -917,13 +1104,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--goal", default="")
     p_ing.add_argument("--query", default="")
     p_ing.add_argument("--depth", default="D2", choices=["D1", "D2", "D3"])
+    p_ing.add_argument("--format", default="", choices=["", "json", "compact"])
     p_ing.add_argument("--no-sidecar", action="store_true")
     p_ing.set_defaults(func=cmd_ingest_external)
 
     p_rep = sub.add_parser("replay", help="Replay a saved CollectBatch snapshot through middleware")
     p_rep.add_argument("--batch", required=True)
     p_rep.add_argument("--depth", default="", choices=["", "D1", "D2", "D3"])
-    p_rep.add_argument("--format", default="json", choices=["json", "compact"])
+    p_rep.add_argument("--format", default="", choices=["", "json", "compact"])
+    p_rep.add_argument("--show-disabled", action="store_true")
+    p_rep.add_argument("--max-stdout-chars", type=int, default=0)
     p_rep.add_argument("--no-sidecar", action="store_true")
     p_rep.set_defaults(func=cmd_replay)
 
@@ -931,8 +1121,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--batch", nargs="+", required=True)
     p_ver.add_argument("--draft", required=True)
     p_ver.add_argument("--depth", default="", choices=["", "D1", "D2", "D3"])
+    p_ver.add_argument("--format", default="", choices=["", "json", "compact"])
     p_ver.add_argument("--no-sidecar", action="store_true")
     p_ver.set_defaults(func=cmd_verify)
+
+    p_di = sub.add_parser("draft-init", help="Generate a schema-valid draft.json skeleton and evidence ID index")
+    p_di.add_argument("--batch", nargs="+", required=True)
+    p_di.add_argument("--out", required=True)
+    p_di.add_argument("--verdict", default="ADOPT", choices=["ADOPT", "COMPOSE", "ADAPT", "BUILD", "PIVOT-KILL"])
+    p_di.add_argument("--target", default="")
+    p_di.add_argument("--format", default="", choices=["", "json", "compact"])
+    p_di.set_defaults(func=cmd_draft_init)
+
+    p_rc = sub.add_parser("recipe", help="Print selected numbered section(s) or TOC from references/channel-recipes.md")
+    p_rc.add_argument("--sections", nargs="*", default=[])
+    p_rc.set_defaults(func=cmd_recipe)
 
     p_ls = sub.add_parser("list-channels", help="List all G0-G5 CLI channels (and optional recipe catalog)")
     p_ls.add_argument("--include-recipes", action="store_true")

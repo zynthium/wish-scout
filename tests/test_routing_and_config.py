@@ -58,6 +58,8 @@ class RoutingAndConfigTests(unittest.TestCase):
             "SCOUT_DECISION_TIMEOUT",
             "SCOUT_RAW_DIR",
             "SCOUT_CACHE_DIR",
+            "SCOUT_PRIVATE_KB_DIRS",
+            "SCOUT_PRIVATE_KB_DIR",
         ):
             os.environ.pop(key, None)
 
@@ -293,7 +295,7 @@ class RoutingAndConfigTests(unittest.TestCase):
         self.assertEqual(skip_map["npm"], "no_matching_tech_stack")
         self.assertEqual(skip_map["crates"], "no_matching_tech_stack")
 
-        # Plan surfaces borderline hesitation zone for ai_agent; D1 skips sidecar blocker
+        # Plan surfaces borderline hesitation zone for ai_agent and prompts for sidecar across all depths unless opted out
         plan = plan_channels(
             intent="ai_agent",
             tech_stack=["python"],
@@ -306,7 +308,136 @@ class RoutingAndConfigTests(unittest.TestCase):
         self.assertIn("mcp-registry", plan["core_channels"])
         self.assertIn("modelscope-mcp", plan["core_channels"])
         self.assertTrue(plan["borderline_channels"])
-        self.assertFalse(plan["preflight"]["tier_a_required"])
+        self.assertEqual([x["id"] for x in plan["preflight"]["tier_a_required"]], ["sidecar"])
+        self.assertTrue(plan["needs_confirmation"])
+
+        # Opting out via skip_sidecar_prompt suppresses the tier_a sidecar prompt
+        plan_opted_out = plan_channels(
+            intent="code_lib",
+            tech_stack=["rust"],
+            depth="D1",
+            query="embedded search",
+            goal="Rust embedded search library",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+        )
+        self.assertFalse(plan_opted_out["preflight"]["tier_a_required"])
+        rec_core_ids = {r["id"] for r in plan_opted_out["recipe_core"]}
+        rec_border_ids = {r["id"] for r in plan_opted_out["recipe_borderline"]}
+        self.assertIn("stdlib-baseline", rec_core_ids)
+        self.assertNotIn("reddit", rec_core_ids)
+        self.assertIn("awesome-meta", rec_border_ids)
+        self.assertTrue(plan_opted_out["recipe_section_lines"])
+
+        # Optional sidecar signal_route honors calibrated core/weak bands and respects negations
+        class _StubSignalClient:
+            enabled = True
+
+            def decide(self, task, payload):
+                assert task == "signal_route"
+                return {"scores": {"model_weights": 0.08, "benchmarks": 0.86, "academic_sota": 0.55}}
+
+        plan_sig = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="rule ocr",
+            goal="不要大模型，做传统规则 OCR 并对比基准速度",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": True, "protocol": "typesafe", "model": "jev-latest"},
+            client=_StubSignalClient(),
+        )
+        self.assertEqual(plan_sig["signal_routing_mode"], "decision_model")
+        self.assertIn("benchmarks", plan_sig["core_signals"])
+        self.assertIn("academic_sota", plan_sig["weak_signals"])
+        self.assertNotIn("model_weights", plan_sig["core_signals"])
+
+        # General-user zero-assumption check: no env/MCP/repo/.scout/signal => empty tier_b_private_consent
+        plan_clean = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="pdf table extraction",
+            goal="Extract tables from local PDF files",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+            has_local_scout_history=False,
+        )
+        self.assertEqual(plan_clean["preflight"]["tier_b_private_consent"], [])
+        self.assertFalse(plan_clean["needs_confirmation"])
+
+        # Configured SCOUT_PRIVATE_KB_DIRS surfaces private_kb in tier_b_private_consent unless authorized
+        kb_dir = Path(self.tmp.name) / "my_kb"
+        kb_dir.mkdir()
+        os.environ["SCOUT_PRIVATE_KB_DIRS"] = str(kb_dir)
+        plan_kb = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="pdf table extraction",
+            goal="Extract tables from local PDF files",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+        )
+        self.assertEqual([x["id"] for x in plan_kb["preflight"]["tier_b_private_consent"]], ["private_kb"])
+        plan_kb_auth = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="pdf table extraction",
+            goal="Extract tables from local PDF files",
+            enable_private=True,
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+        )
+        self.assertEqual(plan_kb_auth["preflight"]["tier_b_private_consent"], [])
+        self.assertIn("private_kb", [x["id"] for x in plan_kb_auth["preflight"]["ready"]])
+        os.environ.pop("SCOUT_PRIVATE_KB_DIRS", None)
+
+        # Connected notes/wiki MCP alias still requires per-run consent before use
+        plan_mcp = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="pdf table extraction",
+            goal="Extract tables from PDFs",
+            configured_mcp=["obsidian"],
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+        )
+        priv_entries = {x["id"]: x for x in plan_mcp["preflight"]["tier_b_private_consent"]}
+        self.assertIn("notes-mcp", priv_entries)
+        self.assertEqual(priv_entries["notes-mcp"]["detected_mcp"], ["obsidian"])
+        self.assertNotIn("notes-mcp", [x["id"] for x in plan_mcp["preflight"]["ready"]])
+
+        # Multilingual private-asset cue (e.g., bookmarks / 灵感库) and repo .scout/ history detection
+        plan_cue = plan_channels(
+            intent="code_lib",
+            depth="D2",
+            tech_stack=[],
+            query="search engine",
+            goal="先查一下我的灵感库和 bookmarks",
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+            has_local_scout_history=True,
+        )
+        cue_priv_ids = {x["id"] for x in plan_cue["preflight"]["tier_b_private_consent"]}
+        self.assertTrue({"private_kb", "history-scout"}.issubset(cue_priv_ids))
+
+        # CLI --repo-path inspects strictly <repo-path>/.scout (empty dir stays silent; non-empty surfaces history-scout)
+        import subprocess
+        empty_repo = Path(self.tmp.name) / "empty_repo"
+        empty_repo.mkdir()
+        (empty_repo / ".scout").mkdir()
+        prefs_skip = Path(self.tmp.name) / "prefs_skip.json"
+        prefs_skip.write_text(json.dumps({"disabled_channels": [], "skip_sidecar_prompt": True}), encoding="utf-8")
+        env_cli = dict(os.environ, SCOUT_PREFS_CONFIG=str(prefs_skip), SCOUT_SIDECAR_CONFIG=str(Path(self.tmp.name) / "none.json"))
+        scout_py = str(CLI_ROOT / "cli/scout.py")
+        r_empty = subprocess.run([sys.executable, scout_py, "plan", "--intent", "code_lib", "--query", "pdf", "--repo-path", str(empty_repo)], capture_output=True, text=True, env=env_cli)
+        self.assertEqual(json.loads(r_empty.stdout)["preflight"]["tier_b_private_consent"], [])
+        (empty_repo / ".scout" / "old.md").write_text("prior scout", encoding="utf-8")
+        r_hist = subprocess.run([sys.executable, scout_py, "plan", "--intent", "code_lib", "--query", "pdf", "--repo-path", str(empty_repo)], capture_output=True, text=True, env=env_cli)
+        self.assertEqual([x["id"] for x in json.loads(r_hist.stdout)["preflight"]["tier_b_private_consent"]], ["history-scout"])
 
         # Preflight reports required recipe keys, respects permanent opt-out & mutex web_search peer
         for k in ("EXA_API_KEY", "TAVILY_API_KEY", "BRAVE_API_KEY", "PRODUCTHUNT_TOKEN"):

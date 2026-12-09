@@ -234,12 +234,12 @@
       "rubric": [
         {
           "id": "proper_subagent_granularity",
-          "description": "保留 scout.py collect 内部并发（不按单个 CLI API 拆子智能体），而将 D3 的 3 个候选仓源码核验并行派发给只读子智能体，并按环节给出模型档位区分与紧凑回传载荷",
+          "description": "采用扁平 Hub-and-Leaf 编排：主模型保留 shortlist 与最终裁决，保留 scout.py collect 内部并发（不按单个 CLI API 拆子智能体），D3 候选仓清单核对用极速廉价档、核心源码核验用中档编码档并行派发只读 Leaf Worker，并约束弱模型微任务单与禁止下放项",
           "critical": true
         },
         {
           "id": "compact_and_ingest_external",
-          "description": "采集使用 --phase discover / --phase verify 与 --format compact（按需 inspect），并将 Exa 结果经 scout.py ingest-external 清洗防注入后并入 verify --batch 核验",
+          "description": "全链路命令使用 --format compact（按需 inspect），Web Leaf Worker 直接落盘 ext.json 并运行 scout.py ingest-external --format compact，仅回传 merged_batch_path 与短摘要并并入 verify --batch 核验",
           "critical": true
         }
       ]

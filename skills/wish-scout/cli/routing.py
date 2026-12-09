@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
 from typing import Any
 
@@ -54,6 +55,7 @@ class RecipeChannelDef:
     signals: tuple[str, ...] = ()
     fallback: str = ""
     note: str = ""
+    default_borderline: bool = False
 
 
 CHANNEL_CATALOG: tuple[ChannelDef, ...] = (
@@ -121,7 +123,7 @@ RECIPE_CHANNELS: tuple[RecipeChannelDef, ...] = (
     RecipeChannelDef("jina-reader", 1, "1. 语义搜索与读页", "MODEL_DRIVEN", "optional", env_vars=("JINA_API_KEY",), mutex_group="page_reader", signals=("page_read",), fallback="改用官网 Markdown 或宿主抓页", note="单页正文可能较大，须先抽取相关章节"),
     RecipeChannelDef("firecrawl", 1, "1. 语义搜索与读页", "MODEL_DRIVEN", "required", env_vars=("FIRECRAWL_API_KEY",), mcp_name="firecrawl", mutex_group="page_reader", signals=("page_read",), fallback="改用 Jina Reader（自托管 Firecrawl 除外）"),
     # Cat 2
-    RecipeChannelDef("awesome-meta", 2, "2. GitHub 生态扩展", "HYBRID", "optional", env_vars=("GITHUB_TOKEN", "GH_TOKEN"), signals=("code_lib", "selfhost_app"), note="先定位 sindresorhus/awesome 子目录再传 --awesome-repos"),
+    RecipeChannelDef("awesome-meta", 2, "2. GitHub 生态扩展", "HYBRID", "optional", env_vars=("GITHUB_TOKEN", "GH_TOKEN"), signals=("code_lib", "selfhost_app"), note="先定位 sindresorhus/awesome 子目录再传 --awesome-repos", default_borderline=True),
     RecipeChannelDef("gh-code-search", 2, "2. GitHub 生态扩展", "HYBRID", "required", env_vars=("GITHUB_TOKEN", "GH_TOKEN"), signals=("code_search",), fallback="降级 Grep.app MCP"),
     RecipeChannelDef("gh-discussions", 2, "2. GitHub 生态扩展", "HYBRID", "required", env_vars=("GITHUB_TOKEN", "GH_TOKEN"), signals=("code_search",), fallback="降级宿主 site:github.com/.../discussions"),
     # Cat 4 (container & OS package managers kept in recipe layer)
@@ -130,18 +132,18 @@ RECIPE_CHANNELS: tuple[RecipeChannelDef, ...] = (
     RecipeChannelDef("homebrew", 4, "4. 容器与系统包源", "HYBRID", "none", signals=("containers",), note="formulae.brew.sh/api/formula/<name>.json"),
     RecipeChannelDef("winget", 4, "4. 容器与系统包源", "HYBRID", "optional", env_vars=("GITHUB_TOKEN", "GH_TOKEN"), signals=("containers",), note="microsoft/winget-pkgs manifest"),
     # Cat 5
-    RecipeChannelDef("llms-txt", 5, "5. 实时文档与源码审讯", "MODEL_DRIVEN", "none", signals=("code_lib", "standards"), note="仅读 /llms.txt 导航索引，勿默认拉取 llms-full.txt"),
+    RecipeChannelDef("llms-txt", 5, "5. 实时文档与源码审讯", "MODEL_DRIVEN", "none", signals=("code_lib", "standards"), note="仅读 /llms.txt 导航索引，勿默认拉取 llms-full.txt", default_borderline=True),
     RecipeChannelDef("deepwiki", 5, "5. 实时文档与源码审讯", "MCP", "none", mcp_name="deepwiki", signals=("code_search",), note="单仓单问题；结论仅作 INFERENCE，关键断言须回源码"),
     RecipeChannelDef("grep-app", 5, "5. 实时文档与源码审讯", "MCP", "none", mcp_name="grep-app", signals=("code_search",), note="字面代码定位，零命中时放宽 path"),
     # Cat 6
-    RecipeChannelDef("openalternative", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("selfhost_app",), note="原始 HTML ~1 MB，先提取名称与链接"),
+    RecipeChannelDef("openalternative", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("selfhost_app",), note="原始 HTML ~1 MB，先提取名称与链接", default_borderline=True),
     RecipeChannelDef("cncf-landscape", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("containers",), note="官方 YAML ~1.17 MB，仅按类别投影少数字段"),
     RecipeChannelDef("thoughtworks-radar", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("standards",), note="记录 ring 与 edition 日期"),
-    RecipeChannelDef("star-history", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("selfhost_app",), note="仅用于核查异常刷星或增速拐点"),
+    RecipeChannelDef("star-history", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("selfhost_app",), note="仅用于核查异常刷星或增速拐点", default_borderline=True),
     RecipeChannelDef("product-hunt", 6, "6. 聚合站、平替与雷达", "HYBRID", "required", env_vars=("PRODUCTHUNT_TOKEN",), signals=("selfhost_app",), fallback="放弃或降级 site:producthunt.com（直连网页易 403）"),
     RecipeChannelDef("aitoolnet", 6, "6. 聚合站、平替与雷达", "HYBRID", "none", signals=("agent_skill", "mcp_tool"), fallback="直连网页易 403，降级 site:aitoolnet.com"),
     # Cat 7
-    RecipeChannelDef("reddit", 7, "7. 技术论坛与工程博客", "MODEL_DRIVEN", "none", signals=("selfhost_app", "code_lib"), note="走宿主 site:reddit.com（直连 API 须 OAuth）"),
+    RecipeChannelDef("reddit", 7, "7. 技术论坛与工程博客", "MODEL_DRIVEN", "none", signals=("selfhost_app", "code_lib"), note="走宿主 site:reddit.com（直连 API 须 OAuth）", default_borderline=True),
     RecipeChannelDef("v2ex", 7, "7. 技术论坛与工程博客", "MODEL_DRIVEN", "none", signals=("zh_ecosystem",), note="走宿主 site:v2ex.com（API v2 须 V2EX_TOKEN）"),
     RecipeChannelDef("eng-blogs", 7, "7. 技术论坛与工程博客", "MODEL_DRIVEN", "none", signals=("web_search", "benchmarks"), note="查一手架构复盘与迁移长文"),
     # Cat 8
@@ -184,9 +186,117 @@ _SIGNAL_PATTERNS: list[tuple[str, str]] = [
     ("containers", r"\b(?:docker|container|oci|ghcr|helm|k8s|kubernetes|homebrew|brew|winget|cli install)\b|容器|镜像"),
     ("benchmarks", r"\b(?:benchmark|leaderboard|latency|throughput|qps|swe-?bench|lmarena|techempower|clickbench|compare|vs\b)\b|基准|评测|压测|榜单|对比"),
     ("standards", r"\b(?:rfc|w3c|tc39|pep|spec(?:ification)?|protocol|openapi|oauth|oidc|standard|radar)\b|标准|规范|协议"),
-    ("private_assets", r"\b(?:obsidian|logseq|notion|confluence|linear|intranet|internal|\.scout)\b|内网|私有|内部仓|知识库|复盘"),
+    ("private_assets", r"\b(?:obsidian|logseq|notion|confluence|linear|feishu|lark|yuque|readwise|raindrop|roam|craft|intranet|internal|wiki|vault|bookmarks?|second[- ]?brain|reading[- ]?list|knowledge[- ]?base|\.scout)\b|内网|私有|内部仓|知识库|笔记|灵感库?|收藏夹?|书签|备忘|复盘"),
     ("code_search", r"\b(?:source code|implementation|internals|architecture|discussions)\b|源码|实现细节"),
 ]
+
+_NOTES_MCP_ALIASES: frozenset[str] = frozenset(
+    {
+        "notes",
+        "notes-mcp",
+        "obsidian",
+        "logseq",
+        "notion",
+        "confluence",
+        "linear",
+        "feishu",
+        "lark",
+        "yuque",
+        "wiki",
+        "kb",
+        "knowledge-base",
+        "readwise",
+    }
+)
+
+
+def _matched_notes_mcps(mcp_set: set[str]) -> list[str]:
+    return sorted(m for m in mcp_set if m in _NOTES_MCP_ALIASES)
+
+_SIGNAL_DESCRIPTIONS: dict[str, str] = {
+    "selfhost_app": "self-hosted apps, UI workbenches, or open-source SaaS alternatives",
+    "mcp_tool": "Model Context Protocol (MCP) servers or tools",
+    "agent_skill": "coding agent skills or plugin packages (e.g., ClawHub/agentskills)",
+    "model_weights": "open-weight AI/ML models or checkpoints (LLM, VLM, OCR, ASR, embedding, reranker)",
+    "dataset": "training, fine-tuning, or evaluation datasets/corpora",
+    "academic_sota": "research papers, arXiv preprints, or frontier algorithms",
+    "zh_ecosystem": "Chinese/China-ecosystem registries (ModelScope, V2EX, Chinese models/docs)",
+    "code_search": "cross-repo code search, internals, DeepWiki, or GitHub Discussions",
+    "private_assets": "user's own private knowledge base or notes of any kind (local docs, vault, bookmarks/ideas collection, team wiki, internal repos, historical .scout/, or connected notes MCP)",
+    "containers": "Docker/OCI images, GHCR, Kubernetes/CNCF, Homebrew, or Winget packages",
+    "benchmarks": "public benchmarks, leaderboards, or throughput/latency comparisons",
+    "standards": "official specs or RFCs (IETF, W3C, TC39, PEP, Rust RFC, OpenAPI, MCP spec)",
+}
+
+
+def get_recipe_section_ranges(recipes_path: Path | None = None) -> dict[str, str]:
+    """Return mapping of recipe section heading ('1. ...') to 'start-end' 1-based line ranges."""
+    target = recipes_path or (Path(__file__).resolve().parent.parent / "references" / "channel-recipes.md")
+    if not target.is_file():
+        return {}
+    lines = target.read_text(encoding="utf-8").splitlines()
+    starts: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        m = re.match(r"^##\s+(\d+\.\s+.+?)\s*$", line)
+        if m:
+            starts.append((idx, m.group(1)))
+    out: dict[str, str] = {}
+    for pos, (start_ln, title) in enumerate(starts):
+        end_ln = starts[pos + 1][0] - 1 if pos + 1 < len(starts) else len(lines)
+        while end_ln > start_ln and not lines[end_ln - 1].strip():
+            end_ln -= 1
+        out[title] = f"{start_ln}-{end_ln}"
+    return out
+
+
+def infer_signals_with_sidecar(
+    intent: str,
+    query: str = "",
+    goal: str = "",
+    explicit_signals: list[str] | None = None,
+    client: Any = None,
+    core_threshold: float = 0.70,
+    weak_threshold: float = 0.40,
+) -> tuple[set[str], set[str], str]:
+    """Use optional sidecar decision model for calibrated core/weak signal routing with regex fallback."""
+    if explicit_signals:
+        core, weak = infer_signals(intent, query=query, goal=goal, explicit_signals=explicit_signals)
+        return core, weak, "explicit"
+    if client is None or not getattr(client, "enabled", False) or not (goal.strip() or query.strip()):
+        core, weak = infer_signals(intent, query=query, goal=goal, explicit_signals=None)
+        return core, weak, "regex_fallback"
+
+    candidates = list(_SIGNAL_DESCRIPTIONS.keys())
+    resp = client.decide(
+        "signal_route",
+        {
+            "intent": intent,
+            "goal": goal,
+            "query": query,
+            "signals": candidates,
+            "descriptions": _SIGNAL_DESCRIPTIONS,
+        },
+    )
+    scores = resp.get("scores") if isinstance(resp, dict) else None
+    if not isinstance(scores, dict) or not scores:
+        core, weak = infer_signals(intent, query=query, goal=goal, explicit_signals=None)
+        return core, weak, "regex_fallback"
+
+    core: set[str] = {"code_lib"} if "code_lib" in INTENT_DEFAULT_SIGNALS.get(intent, ("code_lib",)) else set()
+    weak: set[str] = set()
+    for sig in candidates:
+        raw_val = scores.get(sig)
+        if not isinstance(raw_val, (int, float)):
+            continue
+        val = float(raw_val)
+        if val >= core_threshold:
+            core.add(sig)
+        elif val >= weak_threshold:
+            weak.add(sig)
+    if not core:
+        core.add("code_lib")
+    weak -= core
+    return core, weak, "decision_model"
 
 
 def _normalize_channel_ids(names: list[str] | None) -> set[str]:
@@ -379,6 +489,7 @@ def build_preflight_report(
     has_gh_token: bool = False,
     host_has_search: bool = False,
     configured_mcp: list[str] | None = None,
+    enable_private: bool = False,
 ) -> dict[str, Any]:
     """Build a masked preflight checklist for ONLY the planned channels & sidecar."""
     mcp_set = {m.strip().lower() for m in (configured_mcp or []) if m.strip()}
@@ -393,17 +504,21 @@ def build_preflight_report(
     satisfied_by_peer: list[dict[str, Any]] = []
     skipped_permanent: list[str] = []
 
-    # Sidecar decision model
+    # Sidecar decision model: prompt user before discovery at all depths unless permanently opted out
     if sidecar_status.get("configured"):
         ready.append({"id": "sidecar", "protocol": sidecar_status.get("protocol"), "model": sidecar_status.get("model")})
-    elif depth != DepthLevel.D1.value and not prefs.get("skip_sidecar_prompt"):
+    elif not prefs.get("skip_sidecar_prompt"):
         tier_a_required.append(
             {
                 "id": "sidecar",
                 "kind": "sidecar",
                 "env_vars": ["TYPESAFE_API_KEY", "SCOUT_DECISION_API_KEY"],
-                "options": ["configure (typesafe/openai/anthropic/custom)", "skip_once (--no-sidecar)", "skip_always (channel-prefs --skip-sidecar-prompt)"],
-                "note": "默认推荐 TypeSafe AI Jev (https://api.typesafe.ai/v1, jev-latest)；D1 自动跳过不阻塞",
+                "options": [
+                    "configure (typesafe Jev 或关闭思考的非推理小模型，勿用长 CoT 推理模型)",
+                    "skip_once (--no-sidecar)",
+                    "skip_always (channel-prefs --skip-sidecar-prompt)",
+                ],
+                "note": "默认推荐 TypeSafe AI Jev (https://api.typesafe.ai/v1, jev-latest)；若用 OpenAI/Anthropic 兼容侧车请关闭长思考 CoT 以免超时与隐性 token 膨胀",
             }
         )
     else:
@@ -412,7 +527,7 @@ def build_preflight_report(
                 "id": "sidecar",
                 "kind": "sidecar",
                 "env_vars": ["TYPESAFE_API_KEY", "SCOUT_DECISION_API_KEY"],
-                "note": "D1 或已设 skip_sidecar_prompt，默认以 --no-sidecar 继续（不阻塞）",
+                "note": "已设 skip_sidecar_prompt，默认以 --no-sidecar 继续（不阻塞）",
             }
         )
 
@@ -453,15 +568,24 @@ def build_preflight_report(
             continue
         present = _env_present(ch.env_vars)
         if ch.auth == "private":
-            tier_b_private.append(
-                {
-                    "id": cid,
-                    "kind": "cli",
-                    "configured_env": present,
-                    "env_vars": list(ch.env_vars),
-                    "note": "私有源默认关闭，须用户明确授权并传 --enable-private",
-                }
-            )
+            if enable_private and present:
+                ready.append({"id": cid, "env_vars": present})
+            else:
+                note = (
+                    "已检测到本地私有知识库目录变量，默认关闭，须本轮明确授权并传 --enable-private"
+                    if present
+                    else "上下文/需求涉及私有知识库，默认关闭，须确认目录（SCOUT_PRIVATE_KB_DIRS）并明确授权 --enable-private"
+                )
+                tier_b_private.append(
+                    {
+                        "id": cid,
+                        "kind": "cli",
+                        "configured_env": present,
+                        "env_vars": list(ch.env_vars),
+                        "options": ["authorize_once (--enable-private)", "skip_once", f"disable_permanently (channel-prefs --disable {cid})"],
+                        "note": note,
+                    }
+                )
         elif present:
             ready.append({"id": cid, "env_vars": present})
         elif ch.auth == "optional":
@@ -477,7 +601,30 @@ def build_preflight_report(
         present = _env_present(rec.env_vars)
         if "GITHUB_TOKEN" in rec.env_vars and has_gh_token and "gh_auth" not in present:
             present.append("gh_auth")
-        mcp_ready = bool(rec.mcp_name and rec.mcp_name in mcp_set)
+        matched_notes = _matched_notes_mcps(mcp_set) if rec.id == "notes-mcp" else []
+        mcp_ready = bool((rec.mcp_name and rec.mcp_name in mcp_set) or matched_notes)
+        if rec.auth == "private":
+            if enable_private and (present or mcp_ready):
+                ready.append({"id": rid, "env_vars": present, "mcp": ",".join(matched_notes) if matched_notes else rec.mcp_name})
+                continue
+            entry_priv: dict[str, Any] = {
+                "id": rid,
+                "kind": "recipe",
+                "category": rec.category,
+                "mode": rec.mode,
+                "env_vars": list(rec.env_vars),
+                "fallback": rec.fallback,
+                "options": ["authorize_once", "skip_once", f"disable_permanently (channel-prefs --disable {rid})"],
+                "note": (
+                    f"已检测到知识库/笔记 MCP（{', '.join(matched_notes)}），默认关闭，须本轮明确授权后再优先检索"
+                    if matched_notes
+                    else rec.note
+                ),
+            }
+            if matched_notes:
+                entry_priv["detected_mcp"] = matched_notes
+            tier_b_private.append(entry_priv)
+            continue
         if present or mcp_ready:
             ready.append({"id": rid, "env_vars": present, "mcp": rec.mcp_name if mcp_ready else ""})
             continue
@@ -529,11 +676,15 @@ def plan_channels(
     host_has_search: bool = False,
     configured_mcp: list[str] | None = None,
     extra_recipe_channels: list[str] | None = None,
+    client: Any = None,
+    has_local_scout_history: bool = False,
 ) -> dict[str, Any]:
     """Produce a dry-run discover routing plan with Core / Borderline (hesitation zone) / Skip."""
     active_prefs = prefs or {"disabled_channels": [], "skip_sidecar_prompt": False, "config_path": ""}
     perm_dis = set(active_prefs.get("disabled_channels") or [])
-    core_sigs, weak_sigs = infer_signals(intent, query=query, goal=goal, explicit_signals=signals)
+    core_sigs, weak_sigs, signal_mode = infer_signals_with_sidecar(
+        intent, query=query, goal=goal, explicit_signals=signals, client=client
+    )
 
     core_defs, skipped_metas = resolve_channels(
         intent=intent,
@@ -591,25 +742,47 @@ def plan_channels(
             "fallback": rec.fallback,
             "note": rec.note,
         }
-        if rec.id in extra_rec or (r_sigs & core_sigs and rec.auth != "required"):
+        if rec.id in extra_rec or (r_sigs & core_sigs and rec.auth != "required" and not rec.default_borderline):
             recipe_core.append(item_dict)
         elif r_sigs & (core_sigs | weak_sigs):
             recipe_borderline.append(item_dict)
     recipe_borderline = recipe_borderline[:4]
 
-    recipe_sections = sorted({r["section"] for r in (recipe_core + recipe_borderline)})
+    section_ranges = get_recipe_section_ranges()
+    recipe_sections = sorted({r["section"] for r in recipe_core})
+    recipe_section_lines = {
+        sec: section_ranges[sec]
+        for sec in sorted({r["section"] for r in (recipe_core + recipe_borderline)})
+        if sec in section_ranges
+    }
     gh_discover_cost = sum(1 for cid in core_ids if cid in ("gh-evergreen", "gh-nextgen", "gh-topics"))
     est_verify_cost = 0 if depth == DepthLevel.D1.value else 24  # ~3 candidates * (gh-inspect 6-7 + gh-pitfalls 1)
 
+    # Surface private sources in preflight ONLY when concrete context/env/MCP/repo signals exist (zero assumption for general users)
+    mcp_norm = {m.strip().lower() for m in (configured_mcp or []) if m.strip()}
+    private_cli_targets: list[str] = []
+    if (
+        (_env_present(("SCOUT_PRIVATE_KB_DIRS", "SCOUT_PRIVATE_KB_DIR")) or "private_assets" in core_sigs)
+        and "private_kb" not in perm_dis
+    ):
+        private_cli_targets.append("private_kb")
+
+    private_recipe_targets: list[str] = []
+    if has_local_scout_history and "history-scout" not in perm_dis:
+        private_recipe_targets.append("history-scout")
+    if _matched_notes_mcps(mcp_norm) and "notes-mcp" not in perm_dis:
+        private_recipe_targets.append("notes-mcp")
+
     preflight = build_preflight_report(
-        target_cli_channels=core_ids + (["gh-inspect", "gh-pitfalls", "context7"] if depth != DepthLevel.D1.value else []),
-        target_recipe_channels=[r["id"] for r in recipe_core] + sorted(extra_rec),
+        target_cli_channels=core_ids + private_cli_targets + (["gh-inspect", "gh-pitfalls", "context7"] if depth != DepthLevel.D1.value else []),
+        target_recipe_channels=[r["id"] for r in recipe_core] + sorted(extra_rec) + private_recipe_targets,
         depth=depth,
         sidecar_status=sidecar_status or {"configured": False},
         prefs=active_prefs,
         has_gh_token=has_gh_token,
         host_has_search=host_has_search,
         configured_mcp=configured_mcp,
+        enable_private=enable_private,
     )
 
     return {
@@ -618,6 +791,7 @@ def plan_channels(
         "tech_stack": [s.lower() for s in tech_stack if s.strip()],
         "core_signals": sorted(core_sigs),
         "weak_signals": sorted(weak_sigs),
+        "signal_routing_mode": signal_mode,
         "core_channels": core_ids,
         "borderline_channels": borderline,
         "verify_phase_channels": [c.id for c in CHANNEL_CATALOG if c.phase == "verify" and c.id not in perm_dis]
@@ -627,6 +801,7 @@ def plan_channels(
         "recipe_core": recipe_core,
         "recipe_borderline": recipe_borderline,
         "recipe_sections_to_load": recipe_sections,
+        "recipe_section_lines": recipe_section_lines,
         "estimated_github_requests": {
             "discover_pass": gh_discover_cost,
             "verify_pass_3_repos": est_verify_cost,

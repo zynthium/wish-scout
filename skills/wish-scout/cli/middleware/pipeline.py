@@ -1,7 +1,7 @@
 """Lightweight depth-aware middleware orchestrator."""
 from __future__ import annotations
 
-from cli.middleware.bucket_rerank import rerank_by_buckets
+from cli.middleware.bucket_rerank import rerank_by_buckets, triage_pitfalls
 from cli.middleware.decision_client import DecisionModelClient
 from cli.middleware.safety_screen import screen_items
 from cli.middleware.stop_router import decide_stop_or_dig
@@ -18,8 +18,15 @@ def run_curation_pipeline(
     depth = batch.query_spec.depth or DepthLevel.D2.value
     excerpt_limit = DEPTH_EXCERPT_LIMITS.get(depth, 1200)
 
-    screened, safety_trace = screen_items(batch.items, decision_client, excerpt_limit=excerpt_limit)
+    screened, safety_trace = screen_items(
+        batch.items, decision_client, excerpt_limit=excerpt_limit, query=batch.query_spec.query
+    )
     curated_buckets, rerank_trace = rerank_by_buckets(batch.query_spec, screened, decision_client, excerpt_limit=excerpt_limit)
+    triage_trace = (
+        triage_pitfalls(curated_buckets, decision_client)
+        if (batch.query_spec.phase or "auto").strip().lower() == "verify"
+        else {"mode": "skipped", "input_count": len(curated_buckets.get("pitfalls") or [])}
+    )
     named_gaps, stop_trace = decide_stop_or_dig(batch.query_spec, curated_buckets, decision_client)
 
     return CuratedEvidence(
@@ -28,6 +35,7 @@ def run_curation_pipeline(
         middleware_trace={
             "safety_screen": safety_trace,
             "bucket_rerank": rerank_trace,
+            "pitfall_triage": triage_trace,
             "stop_router": stop_trace,
         },
         channel_status_summary=[

@@ -3,10 +3,11 @@
 > **使用规则**：不要在 Step 0 全量加载本文件；仅按 `scout.py plan` 返回的 `recipe_sections_to_load` 阅读已启用章节。所有带 **`[KEY]`** 标记的直连入口须经 `scout.py preflight` 在开跑前向用户确认**配置 / 本次放弃 / 永久放弃（`channel-prefs --disable <id>`）**。
 
 ## 0. 私有知识库与内置基线
+- **多用户静默感知原则**：不要假定用户一定拥有自建知识库或某种固定形态，也不要扫描 `$HOME` 等仓外目录；仅当已有上下文/记忆、环境变量、仓内非空 `.scout/` 或已挂载的笔记/Wiki/知识库 MCP 显示存在时，才在 Step 0 合并确认卡中按该用户的实际类型询问是否本轮授权优先检索，无迹象则静默跳过。
 - **当前仓 / CodeGraph**：若业务仓存在 `.codegraph/`，先用 CodeGraph 查符号/调用链，再配合 `local_repo`；不要导出整仓。
 - **标准库基线**（`stdlib-baseline`，免 Key）：外搜前先核对目标语言标准库、现有数据库扩展（如 SQLite FTS5 / PostgreSQL `pg_trgm`）或云原生内置能力，避免重复造轮子或过度引入依赖。
-- **组织内仓 / 历史 `.scout/`**（`[PRIVATE]`）：仅用户明确授权后启用。多本地目录设 `SCOUT_PRIVATE_KB_DIRS`（以 `:` / `;` 分隔）并传 `--enable-private`；检索当前仓历史 `.scout/` 需显式传 `--include-history` 并注明结论日期。
-- **笔记 MCP**（`notes-mcp`，`[PRIVATE]`，Notion / Confluence / Linear / Obsidian）：先查元信息/标题，再读目标页；未连接记 `disabled`，未授权记 `unauthorized`。
+- **自有私有知识库 / 组织内仓 / 历史 `.scout/`**（`[PRIVATE]`）：类型不限（本地文档、个人笔记/收藏库、团队 Wiki、内部仓等），仅用户明确授权后启用。多本地目录设 `SCOUT_PRIVATE_KB_DIRS`（以 `:` / `;` 分隔）并传 `--enable-private`；检索当前仓历史 `.scout/` 需显式传 `--include-history` 并注明结论日期。
+- **笔记 / Wiki / 知识库 MCP**（`notes-mcp`，`[PRIVATE]`，如 Obsidian / Logseq / Notion / Confluence / Linear / 飞书等）：即使已挂载也须经本轮明确授权后再查；先查元信息/标题再读目标页；未连接记 `disabled`，未授权记 `unauthorized`。
 
 ## 1. 语义搜索与读页（同槽位互斥，不重复调多家）
 - **搜索商槽位（`web_search`）**：若宿主自带 Web 搜索或已配妥任一家，**不再**提示配置其余几家：

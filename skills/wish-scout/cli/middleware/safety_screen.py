@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from cli.middleware.decision_client import DecisionModelClient
+from cli.middleware.text_utils import clean_excerpt
 from cli.schemas import EvidenceItem, SafetyLabel
 
 INJECTION_PATTERNS = [
@@ -33,19 +34,39 @@ def screen_items(
     excerpt_limit: int = 1200,
     gray_low: float = 0.45,
     gray_high: float = 0.75,
+    query: str = "",
 ) -> tuple[list[tuple[EvidenceItem, str, str, bool, bool]], dict[str, Any]]:
     results: list[tuple[EvidenceItem, str, str, bool, bool]] = []
     dropped = 0
     sanitized = 0
+    regex_pre_dropped = 0
+
+    # Deterministic pre-filter & L0 template stripping before calling the sidecar saves tokens safely
+    surviving: list[tuple[EvidenceItem, str, str, bool]] = []
+    for item in items:
+        raw_text = (item.content_excerpt or "")[:excerpt_limit]
+        is_external = item.channel not in ("local_repo", "private_kb")
+        if is_external and any(p.search(raw_text) for p in INJECTION_PATTERNS):
+            dropped += 1
+            regex_pre_dropped += 1
+            continue
+        cleaned_for_model = (
+            clean_excerpt(item.channel, raw_text, query=query, max_chars=excerpt_limit) or raw_text
+            if is_external
+            else raw_text
+        )
+        surviving.append((item, raw_text, cleaned_for_model, is_external))
 
     model_by_id: dict[str, dict[str, Any]] = {}
     used_model = False
-    external_items = [item for item in items if item.channel not in ("local_repo", "private_kb")]
-    if external_items and client.enabled:
+    external_for_model = [
+        (item, cleaned) for item, _raw, cleaned, is_ext in surviving if is_ext
+    ]
+    if external_for_model and client.enabled:
         batch_payload = {
             "items": [
-                {"id": item.evidence_id, "channel": item.channel, "text": (item.content_excerpt or "")[:excerpt_limit]}
-                for item in external_items
+                {"id": item.evidence_id, "channel": item.channel, "text": cleaned}
+                for item, cleaned in external_for_model
             ]
         }
         resp = client.decide("safety_screen_batch", batch_payload)
@@ -55,9 +76,8 @@ def screen_items(
                 if isinstance(entry, dict) and entry.get("id"):
                     model_by_id[str(entry["id"])] = entry
 
-    for item in items:
-        text = (item.content_excerpt or "")[:excerpt_limit]
-        is_external = item.channel not in ("local_repo", "private_kb")
+    for item, raw_text, cleaned_text, is_external in surviving:
+        text = cleaned_text if is_external else raw_text
 
         model_entry = model_by_id.get(item.evidence_id)
         if model_entry and "label" in model_entry:
@@ -80,15 +100,11 @@ def screen_items(
 
         # Trusted local/private repository snippets are never dropped by external-injection regexes
         if not is_external:
-            results.append((item, SafetyLabel.SAFE.value, text, False, False))
+            results.append((item, SafetyLabel.SAFE.value, raw_text, False, False))
             continue
 
-        # Regex fallback (also covers any external item missing from batch sidecar response)
-        if any(p.search(text) for p in INJECTION_PATTERNS):
-            dropped += 1
-            continue
-
-        if any(p.search(text) for p in SUSPICIOUS_PATTERNS):
+        # Regex fallback for suspicious directives (hard INJECTION_PATTERNS already dropped above)
+        if any(p.search(raw_text) for p in SUSPICIOUS_PATTERNS):
             sanitized += 1
             cleaned = text
             for p in SUSPICIOUS_PATTERNS:
@@ -103,6 +119,7 @@ def screen_items(
     return results, {
         "mode": "decision_model" if used_model else "regex_fallback",
         "input_count": len(items),
+        "regex_pre_dropped": regex_pre_dropped,
         "dropped_injection": dropped,
         "sanitized_suspicious": sanitized,
     }

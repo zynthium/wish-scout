@@ -4,12 +4,13 @@ version: "1.0.0"
 defaults:
   depth: "D2"
   phase: "auto"  # CLI discover/verify split recommended via --phase discover | verify
-  format: "json"  # Agent runs should pass --format compact for token efficiency
+  format: "json"  # Agent runs should pass --format compact (or set SCOUT_DEFAULT_FORMAT=compact)
   timeout_seconds: 15.0
   gray_zone_low: 0.45
   gray_zone_high: 0.75
   bucket_quotas:
     default: { local: 4, evergreen: 6, nextgen: 6, alternative: 4, docs: 4, health: 8, pitfalls: 6, academic: 4 }
+    discover_d1: { local: 3, evergreen: 4, nextgen: 4, alternative: 3, docs: 2, health: 2, pitfalls: 2, academic: 3 }
     discover: { local: 4, evergreen: 8, nextgen: 8, alternative: 6, docs: 4, health: 4, pitfalls: 4, academic: 6 }
     verify: { local: 2, evergreen: 4, nextgen: 4, alternative: 2, docs: 6, health: 12, pitfalls: 8, academic: 2 }
 
@@ -32,7 +33,7 @@ signals:
 
 depth_profiles:
   D1:
-    label: "极速摸底（仅宽表简介，不阻断侧车）"
+    label: "极速摸底（轻量 discover 宽表，跳过 G4；未配置侧车开跑前提示配置或跳过）"
     excerpt_max_chars: 600
     allow_g4_pitfalls_and_supply_chain: false
     allow_second_round_dig: false

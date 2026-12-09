@@ -23,12 +23,14 @@ English | [简体中文](README_zh.md)
    - **G4 (Pitfalls & Supply Chain, `verify` phase / `D2–D3`)**: multi-repo `gh-pitfalls` (`--pitfall-state all|open|closed`), candidate-targeted `hn-pitfalls` (with pitfall modifiers & quote stripping), `gh-inspect` (4D health + root manifest), multi-package `deps` (`deps.dev v3 + ecosyste.ms + OSV.dev`), `scorecard`, `eol`.
    - **G5 (Docs & Academic)**: `arxiv` (`discover`, relaxed-query fallback), `context7` v2 (`verify`, isolated `docs` bucket, optional `CONTEXT7_API_KEY`).
    - **Lazy-Loaded Recipe Layer ([`references/channel-recipes.md`](skills/wish-scout/references/channel-recipes.md))**: paid searchers & readers (`Exa`, `Tavily`, `Brave`, `Jina Reader`, `Firecrawl` with mutual-exclusion slots), container/OS registries (`Docker Hub`, `GHCR`, `Homebrew`, `Winget`), `/llms.txt`, `DeepWiki MCP`, `Grep.app MCP`, aggregators/radars (`OpenAlternative`, `CNCF Landscape`, `ThoughtWorks Tech Radar`, `Star History`, `Product Hunt`, `AIToolnet`), forums (`Reddit`, `V2EX`, engineering blogs), benchmarks (`SWE-bench`, `LMArena`, `Artificial Analysis`, `TechEmpower`, `ClickBench`), and specs (`IETF RFC`, `W3C`, `TC39`, `PEP`, `Rust RFCs`, `OpenAPI`, `MCP`, `agentskills.io`).
-3. **Dynamic Signal Routing, Credential Preflight & Hesitation Zone**:
-   - Multi-label `--signals` with `plan` / `preflight` surfaces missing API keys (`Tier A` required / `Tier B` private consent / `Tier C` optional quota) and up to 4 `borderline_channels` in a **single confirmation card** before fetching — offering configure, skip once, or permanently disable (`channel-prefs --disable <id>` saved to `~/.config/wish-scout/preferences.json`, `0600`). `D1` never blocks on an unconfigured sidecar.
-4. **Breadth-First Denoising, Compact Output & Sub-Agent Isolation**:
-   - Channel-aware L0 cleaning + CJK 2-gram tokenization + canonical cross-channel deduplication + Okapi **BM25 + RRF + MMR** diversity reranking.
-   - `--format compact` renders a single-line index envelope while keeping full JSON archived on disk for targeted `inspect --ids ...`; `ingest-external` screens MCP/web/sub-agent snippets into the `verify` closure; `SKILL.md` defines host-agnostic sub-agent delegation with tiered model recommendations.
-5. **Pluggable Multi-Protocol Sidecar & 5-Way Decision Card** (**`typesafe` Jev System One** / `openai` / `anthropic` / `custom`) — runs P0 prompt-injection screening, bucketed reranking, early-stop gap routing, and claim/hard-constraint verification; strictly reports `found / confirmed-zero / none-found / unavailable / disabled / unauthorized` and stops after outputting an `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` card until human confirmation.
+3. **Dynamic Signal Routing, Built-In-First Priority & Silent Private-Source Preflight**:
+   - Follow a strict lookup order: built-in stdlib/DB/cloud capabilities → current repo `local_repo` (plus authorized private knowledge bases / repo `.scout/`) → host built-in web search (`--host-search`), already-connected MCPs (`--configured-mcp`), and zero-key CLI channels → keyed recipe channels only when gaps remain.
+   - Multi-label `--signals` with `plan` / `preflight` (optionally calibrated via sidecar `signal_route` when configured) surfaces the sidecar prompt across **all depth tiers** (`D1/D2/D3`, unless permanently skipped via `channel-prefs --skip-sidecar-prompt`), missing API keys (`Tier A`), private-source consent (`Tier B` — surfaced **only** when concrete context, env vars, connected notes/wiki MCPs, or a non-empty repo `.scout/` exist, never assuming every user has one or scanning outside `--repo-path`), and up to 4 `borderline_channels` in a **single confirmation card**.
+4. **Breadth-First Denoising, End-to-End Compact Output & Flat Hub-and-Leaf Orchestration**:
+   - Channel-aware L0 cleaning + CJK 2-gram tokenization + canonical cross-channel deduplication + Okapi **BM25 + RRF + MMR** diversity reranking, with tighter `D1` discover quotas and deterministic `stop_router` short-circuiting on explicit `D2/D3` `discover` passes.
+   - `--format compact` is supported across `plan`, `preflight`, `collect`, `replay`, `inspect` (`--fields`), `ingest-external`, `verify` (with merged 6-state channel disclosure), and `draft-init` (plus `SCOUT_DEFAULT_FORMAT=compact` and `recipe --sections <n...>` for partial recipe loading; raw JSON stays archived on disk).
+   - `SKILL.md` uses a flat **Hub-and-Leaf** delegation model: the main model keeps Step 0 distillation, shortlist selection, and the final verdict, while fast/low-cost read-only leaf workers handle external MCP/web extraction (writing `ext.json` and calling `ingest-external` directly), targeted retries, and `D3` manifest checklists under strict micro-brief constraints (`D3` core source audits use a mid-tier coding worker).
+5. **Pluggable Multi-Protocol Sidecar & 5-Way Decision Card** (**`typesafe` Jev System One** / `openai` / `anthropic` / `custom`; use non-reasoning / thinking-disabled small models for OpenAI/Anthropic compatibility) — runs optional `signal_route`, pre-filtered P0 prompt-injection screening, bucketed reranking, verify-phase `pitfall_triage` (`BLOCKER / WORKAROUND / STALE_OR_FIXED / QUESTION`), early-stop gap routing, and claim/hard-constraint verification with token usage tracking across all three protocols; strictly reports `found / confirmed-zero / none-found / unavailable / disabled / unauthorized` and stops after outputting an `ADOPT / COMPOSE / ADAPT / BUILD / PIVOT-KILL` card until human confirmation.
 
 ---
 
@@ -77,8 +79,8 @@ printf '%s' "$TYPESAFE_API_KEY" | python3 skills/wish-scout/cli/scout.py sidecar
 # List G0-G5 CLI channels (+ optional recipe catalog)
 python3 skills/wish-scout/cli/scout.py list-channels --include-recipes
 
-# Dry-run routing plan (core, borderline hesitation zone, recipe sections & preflight)
-python3 skills/wish-scout/cli/scout.py plan \
+# Dry-run routing plan (core, borderline hesitation zone, recipe line ranges & preflight)
+python3 skills/wish-scout/cli/scout.py plan --format compact \
   --goal "Rust embedded full-text search with Chinese tokenization" \
   --query "rust embedded full text search" \
   --intent code_lib --stack rust --depth D2 --host-search
@@ -100,9 +102,12 @@ python3 skills/wish-scout/cli/scout.py collect \
   --target-repos quickwit-oss/tantivy meilisearch/meilisearch \
   --packages cargo:tantivy@0.22.0
 
-# Drill down into full archived excerpts, ingest MCP/web evidence, or manage opt-outs
-python3 skills/wish-scout/cli/scout.py inspect --batch /tmp/wish-scout/raw/<run>/collect_batch.json --ids ev_gh_evergreen_1
-python3 skills/wish-scout/cli/scout.py ingest-external --batch /tmp/wish-scout/raw/<run>/collect_batch.json --input /tmp/ext.json
+# Slice recipe sections, inspect excerpts, ingest MCP/web evidence, init draft, verify, or manage opt-outs
+python3 skills/wish-scout/cli/scout.py recipe --sections 1 9
+python3 skills/wish-scout/cli/scout.py inspect --format compact --fields excerpt --batch /tmp/wish-scout/raw/<run>/collect_batch.json --ids ev_gh_evergreen_1
+python3 skills/wish-scout/cli/scout.py ingest-external --format compact --batch /tmp/wish-scout/raw/<run>/collect_batch.json --input /tmp/ext.json
+python3 skills/wish-scout/cli/scout.py draft-init --format compact --batch /tmp/wish-scout/raw/<run>/collect_batch.json --out /tmp/wish-scout/raw/<run>/draft.json
+python3 skills/wish-scout/cli/scout.py verify --format compact --batch /tmp/wish-scout/raw/<run>/collect_batch.json --draft /tmp/wish-scout/raw/<run>/draft.json
 python3 skills/wish-scout/cli/scout.py channel-prefs --disable product-hunt tavily
 ```
 

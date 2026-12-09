@@ -47,6 +47,15 @@ TASK_SYSTEM_PROMPTS = {
         "Verify whether each claim is supported, contradicted, or unmentioned by its cited evidence excerpt. "
         'Reply strictly with JSON: {"verifications": [{"claim_id": "<id>", "label": "SUPPORTED|CONTRADICTED|UNMENTIONED", "confidence": 0.0-1.0, "note": "..."}]}'
     ),
+    "signal_route": (
+        "Score how relevant each discovery signal is for the given software reconnaissance goal and query. "
+        "Respect negations (e.g., 'no LLM' scores low on model_weights). "
+        'Reply strictly with JSON: {"scores": {"<signal>": 0.0-1.0}}'
+    ),
+    "pitfall_triage": (
+        "Classify each software issue or community pitfall into severity/freshness labels. "
+        'Reply strictly with JSON: {"results": [{"id": "<id>", "label": "BLOCKER|WORKAROUND|STALE_OR_FIXED|QUESTION", "confidence": 0.0-1.0}]}'
+    ),
 }
 
 
@@ -225,7 +234,7 @@ class DecisionModelClient:
 
     def _post_json(self, url: str, body_dict: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         safe_url = validate_api_base(url)
-        data = json.dumps(body_dict, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(safe_url, data=data, headers=headers, method="POST")
         with _SAFE_OPENER.open(req, timeout=self.config.timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
@@ -238,10 +247,16 @@ class DecisionModelClient:
         if not isinstance(usage, dict):
             return
         with self._lock:
-            for key in ("input_tokens", "output_tokens"):
-                val = usage.get(key)
-                if isinstance(val, (int, float)):
-                    self.usage_totals[key] += int(val)
+            in_val = usage.get("input_tokens")
+            if not isinstance(in_val, (int, float)):
+                in_val = usage.get("prompt_tokens")
+            if isinstance(in_val, (int, float)):
+                self.usage_totals["input_tokens"] += int(in_val)
+            out_val = usage.get("output_tokens")
+            if not isinstance(out_val, (int, float)):
+                out_val = usage.get("completion_tokens")
+            if isinstance(out_val, (int, float)):
+                self.usage_totals["output_tokens"] += int(out_val)
             cost_val = usage.get("cost")
             if isinstance(cost_val, (int, float)):
                 self.usage_totals["cost"] += float(cost_val)
@@ -608,6 +623,92 @@ class DecisionModelClient:
                     self.last_error = f"partial_chunk_fallback: {first_err}"
             return {"verifications": verifications}
 
+        if task == "signal_route":
+            candidates = [str(s).strip() for s in (payload.get("signals") or []) if str(s).strip()]
+            if not candidates:
+                return {"scores": {}}
+            state = {
+                "intent": payload.get("intent", ""),
+                "goal": payload.get("goal", ""),
+                "query": payload.get("query", ""),
+            }
+            descs = payload.get("descriptions") or {}
+            questions = {
+                f"sig__{sig}": {
+                    "type": "noul",
+                    "instructions": f"Should reconnaissance enable channel signal `{sig}` ({descs.get(sig, sig)}) for `goal` and `query`?",
+                    "criteria": {
+                        "true": f"User genuinely needs sources matching `{sig}` (not negated or excluded).",
+                        "false": f"Irrelevant to `{sig}` or explicitly excluded/negated in `goal`/`query`.",
+                    },
+                }
+                for sig in candidates
+            }
+            resp = self._post_typesafe(state, questions)
+            answers = resp.get("answers") or {}
+            scores: dict[str, float] = {}
+            for sig in candidates:
+                val = (answers.get(f"sig__{sig}") or {}).get("noul")
+                if isinstance(val, (int, float)):
+                    scores[sig] = round(max(0.0, min(1.0, float(val))), 4)
+            return {"scores": scores}
+
+        if task == "pitfall_triage":
+            items = list(payload.get("items") or [])
+            chunks = [items[i : i + TYPESAFE_CHUNK_SIZE] for i in range(0, len(items), TYPESAFE_CHUNK_SIZE)]
+            if not chunks:
+                return {"results": []}
+
+            def _do_triage(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                mapped = _make_slug_map(chunk, "id")
+                state = {
+                    "items": {
+                        slug: {
+                            "channel": it.get("channel", ""),
+                            "title": it.get("title", ""),
+                            "state": it.get("state", ""),
+                            "excerpt": it.get("excerpt", ""),
+                        }
+                        for slug, it in mapped
+                    }
+                }
+                questions = {
+                    f"triage__{slug}": {
+                        "type": "choice",
+                        "instructions": f"Classify pitfall severity and freshness of `items.{slug}` for technology adoption.",
+                        "criteria": {
+                            "BLOCKER": "Severe architectural limit, data loss, memory leak, license change, security issue, or unmaintained repo.",
+                            "WORKAROUND": "Real active pitfall or migration friction with a known workaround or config knob.",
+                            "STALE_OR_FIXED": "Already resolved in a newer release or applies only to an obsolete version.",
+                            "QUESTION": "General usage question, feature wish, or low-signal chatter without a concrete defect.",
+                        },
+                    }
+                    for slug, _ in mapped
+                }
+                resp = self._post_typesafe(state, questions)
+                answers = resp.get("answers") or {}
+                out: list[dict[str, Any]] = []
+                for slug, it in mapped:
+                    ans = answers.get(f"triage__{slug}")
+                    if isinstance(ans, dict) and ans.get("choice") in ("BLOCKER", "WORKAROUND", "STALE_OR_FIXED", "QUESTION"):
+                        conf = ans.get("confidence")
+                        out.append(
+                            {
+                                "id": it["id"],
+                                "label": ans["choice"],
+                                "confidence": float(conf) if isinstance(conf, (int, float)) else 0.8,
+                            }
+                        )
+                return out
+
+            results, ok_cnt, first_err = self._run_chunks_concurrently(chunks, _do_triage)
+            if ok_cnt == 0:
+                raise RuntimeError(first_err or "all sidecar chunks failed")
+            if first_err:
+                with self._lock:
+                    self.last_error = f"partial_chunk_fallback: {first_err}"
+            return {"results": results}
+
         raise ValueError(f"Unsupported task for typesafe protocol: {task}")
 
     def _post_openai_task(self, sys_prompt: str, task: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -621,10 +722,11 @@ class DecisionModelClient:
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False, separators=(",", ":"))},
             ],
         }
         resp = self._post_json(url, req_body, headers)
+        self._accumulate_usage(resp.get("usage"))
         choices = resp.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise ValueError("OpenAI response missing choices[0]")
@@ -653,10 +755,11 @@ class DecisionModelClient:
             "temperature": 0,
             "system": sys_prompt,
             "messages": [
-                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False)},
+                {"role": "user", "content": json.dumps({"task": task, "payload": payload}, ensure_ascii=False, separators=(",", ":"))},
             ],
         }
         resp = self._post_json(url, req_body, headers)
+        self._accumulate_usage(resp.get("usage"))
         blocks = resp.get("content") or []
         text_parts = [
             str(b.get("text") or "")
@@ -692,6 +795,7 @@ class DecisionModelClient:
                 "safety_screen_batch": ("items", "results"),
                 "rerank_batch": ("items", "scores"),
                 "claim_verify_batch": ("claims", "verifications"),
+                "pitfall_triage": ("items", "results"),
             }.get(task)
             if batch_spec:
                 in_key, out_key = batch_spec

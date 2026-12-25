@@ -71,7 +71,7 @@ done
 
 USER_HOME="${HOME:-}"
 if [[ -z "$USER_HOME" && "$TARGET" != "custom" ]]; then
-  USER_HOME="$(cd ~ 2>/dev/null && pwd || true)"
+  USER_HOME="$(if cd ~ 2>/dev/null; then pwd; fi)"
   [[ -n "$USER_HOME" ]] || die "HOME is not set; please set HOME or use --target custom --dir <path>"
 fi
 

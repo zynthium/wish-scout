@@ -465,6 +465,54 @@ class RoutingAndConfigTests(unittest.TestCase):
         self.assertEqual(len(pf_mutex["satisfied_by_peer"]), 2)
         self.assertTrue(clear_channel_preferences())
 
+    def test_history_scout_consent_archive_permissions_and_installer_dir_guard(self):
+        import subprocess
+
+        # 1. history-scout moves to ready when enable_private=True (no infinite confirmation loop)
+        plan_hist_auth = plan_channels(
+            intent="code_lib",
+            tech_stack=["python"],
+            depth="D2",
+            query="pdf table",
+            goal="Extract tables from PDF",
+            enable_private=True,
+            has_local_scout_history=True,
+            prefs={"disabled_channels": [], "skip_sidecar_prompt": True},
+            sidecar_status={"configured": False},
+        )
+        self.assertEqual(plan_hist_auth["preflight"]["tier_b_private_consent"], [])
+        self.assertIn("history-scout", [x["id"] for x in plan_hist_auth["preflight"]["ready"]])
+        self.assertFalse(plan_hist_auth["needs_confirmation"])
+
+        # 2. Raw archive defaults to UID-scoped temp dir with 0700 dir / 0600 file permissions & refuses symlinks
+        raw_base = get_raw_base_dir()
+        if hasattr(os, "getuid"):
+            self.assertIn(f"wish-scout-{os.getuid()}", str(raw_base))
+        os.environ["SCOUT_RAW_DIR"] = str(Path(self.tmp.name) / "priv_raw")
+        arch_path, _ = archive_json("perm_run", "batch", {"secret": "local_code"})
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(Path(arch_path).stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(Path(arch_path).parent.stat().st_mode), 0o700)
+            symlink_target = Path(self.tmp.name) / "outside.json"
+            symlink_target.write_text("do not overwrite", encoding="utf-8")
+            evil_link = Path(arch_path).parent / "evil.json"
+            evil_link.symlink_to(symlink_target)
+            with self.assertRaises(OSError):
+                archive_json("perm_run", "evil", {"x": 1})
+            self.assertEqual(symlink_target.read_text(encoding="utf-8"), "do not overwrite")
+
+        # 3. install.sh refuses to nest symlink inside an existing non-symlink directory
+        existing_dir = Path(self.tmp.name) / "skills_dir"
+        (existing_dir / "wish-scout").mkdir(parents=True)
+        r_inst = subprocess.run(
+            ["/bin/bash", str(ROOT / "install.sh"), "--target", "custom", "--dir", str(existing_dir)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r_inst.returncode, 0)
+        self.assertIn("not a symlink", r_inst.stderr)
+        self.assertFalse((existing_dir / "wish-scout" / "wish-scout").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

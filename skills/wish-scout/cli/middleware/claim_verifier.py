@@ -235,6 +235,19 @@ def verify_decision_card(
         elif label == ClaimLabel.UNMENTIONED.value or gray:
             downgraded.append(claim.claim_id)
 
+    if not draft.claims and active_depth in (DepthLevel.D2.value, DepthLevel.D3.value):
+        verifications.append(
+            ClaimVerification(
+                "c_missing_claims",
+                ClaimLabel.UNMENTIONED.value,
+                0.95,
+                False,
+                "",
+                f"{active_depth} decision card draft must include at least one claim backed by evidence_id",
+            )
+        )
+        blocked.append("c_missing_claims")
+
     # Cross-check hard_constraint_matrix evidence references (and D3 strict tier for PASS entries)
     for idx, row in enumerate(draft.hard_constraint_matrix or [], start=1):
         if not isinstance(row, dict):
@@ -242,7 +255,20 @@ def verify_decision_card(
         hc_id = f"hc_{idx}"
         ev_id = str(row.get("evidence_id") or "").strip().strip("[]")
         status_val = str(row.get("status") or "").strip().upper()
-        if not ev_id or ev_id.lower() in ("n/a", "none", "-", "unverified"):
+        missing_ref = not ev_id or ev_id.lower() in ("n/a", "none", "-", "unverified")
+        if missing_ref:
+            if status_val in ("PASS", "FAIL", "PARTIAL"):
+                verifications.append(
+                    ClaimVerification(
+                        hc_id,
+                        ClaimLabel.UNMENTIONED.value,
+                        0.95,
+                        False,
+                        "",
+                        f"hard_constraint_matrix[{idx - 1}] marked {status_val} without a valid evidence_id",
+                    )
+                )
+                blocked.append(hc_id)
             continue
         ev = evidence_map.get(ev_id)
         if ev is None:

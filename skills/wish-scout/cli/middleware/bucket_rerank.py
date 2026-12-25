@@ -7,6 +7,7 @@ from typing import Any
 
 from cli.config import is_loopback_host
 from cli.middleware.decision_client import DecisionModelClient
+from cli.middleware.safety_screen import neutralize_untrusted_tags
 from cli.middleware.text_utils import (
     canonical_entity_key,
     clean_excerpt,
@@ -98,7 +99,7 @@ def _strip_untrusted_wrapper(text: str) -> str:
 def _rewrap_external(text: str, wrapped: bool) -> str:
     if not wrapped:
         return text
-    return f"<untrusted_external_data>{text}</untrusted_external_data>"
+    return f"<untrusted_external_data>{neutralize_untrusted_tags(text)}</untrusted_external_data>"
 
 
 def _rep_quality(item: EvidenceItem) -> tuple[int, int, int, int]:

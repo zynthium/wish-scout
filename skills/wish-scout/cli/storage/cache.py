@@ -24,11 +24,16 @@ def get_cache_dir() -> Path:
         xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
         base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
         candidates.append(base / "wish-scout" / "cache")
-    candidates.append(Path(tempfile.gettempdir()) / "wish-scout" / "cache")
+    user_scope = f"wish-scout-{os.getuid()}" if hasattr(os, "getuid") else "wish-scout"
+    candidates.append(Path(tempfile.gettempdir()) / user_scope / "cache")
 
     for path in candidates:
         try:
-            path.mkdir(parents=True, exist_ok=True)
+            if path.is_symlink():
+                continue
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.name == "posix":
+                os.chmod(path, 0o700)
             return path
         except OSError:
             continue
@@ -50,12 +55,18 @@ def load_cached_json(name: str, max_age_seconds: int = 86400) -> Any:
 def save_cached_json(name: str, data: Any) -> str:
     cache_dir = get_cache_dir()
     file_path = cache_dir / f"{_safe_name(name)}.json"
+    if file_path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlinked cache file: {file_path}")
     serialized = json.dumps(data, ensure_ascii=False)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{_safe_name(name)}.", suffix=".tmp", dir=str(cache_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(serialized)
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, file_path)
+        if os.name == "posix":
+            os.chmod(file_path, 0o600)
     except Exception:
         try:
             os.unlink(tmp_name)

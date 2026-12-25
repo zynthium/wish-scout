@@ -604,7 +604,8 @@ def build_preflight_report(
         matched_notes = _matched_notes_mcps(mcp_set) if rec.id == "notes-mcp" else []
         mcp_ready = bool((rec.mcp_name and rec.mcp_name in mcp_set) or matched_notes)
         if rec.auth == "private":
-            if enable_private and (present or mcp_ready):
+            requires_backing = bool(rec.env_vars or rec.mcp_name)
+            if enable_private and (not requires_backing or present or mcp_ready):
                 ready.append({"id": rid, "env_vars": present, "mcp": ",".join(matched_notes) if matched_notes else rec.mcp_name})
                 continue
             entry_priv: dict[str, Any] = {
@@ -643,9 +644,6 @@ def build_preflight_report(
         if rec.auth == "required":
             entry["options"] = ["configure_key", "skip_once", f"disable_permanently (channel-prefs --disable {rid})"]
             tier_a_required.append(entry)
-        elif rec.auth == "private":
-            entry["options"] = ["authorize_once", "skip_once"]
-            tier_b_private.append(entry)
         else:
             tier_c_optional.append(entry)
 

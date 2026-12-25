@@ -58,8 +58,8 @@ class _FakeHTTPResponse:
         self.status = status
         self.headers = {"Content-Type": content_type}
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        return self._body if size is None or size < 0 else self._body[:size]
 
     def getcode(self) -> int:
         return self.status
@@ -512,6 +512,82 @@ class CollectorTests(unittest.TestCase):
         mpkb, ipkb = collect_private_kb("tantivy")
         if mpkb.status == ChannelStatus.FOUND.value:
             self.assertEqual(len(ipkb), 2)
+
+    def test_production_hardening_repo_validation_http_limits_and_git_grep_exclusion(self):
+        import shutil as _shutil
+        import subprocess
+        import urllib.request
+        from cli.collectors.base import MAX_HTTP_RESPONSE_BYTES, _NoCrossHostAuthRedirectHandler, _UnsafeCollectorRedirectError
+        from cli.collectors.github import validate_github_repo
+
+        # 1. GitHub repo slug validator rejects traversal, query injection, extra segments
+        self.assertEqual(validate_github_repo("quickwit-oss/tantivy"), "quickwit-oss/tantivy")
+        for bad in ("../user/keys", "owner/repo?per_page=100", "owner/repo/extra", "./repo", "owner/..", "owner/repo#frag"):
+            self.assertIsNone(validate_github_repo(bad), bad)
+        with patch("cli.collectors.github.http_get_json") as mock_gh:
+            m_bad, _ = collect_github_inspect("r_sec", "../user/keys")
+            self.assertEqual(m_bad.status, ChannelStatus.UNAVAILABLE.value)
+            mock_gh.assert_not_called()
+            m_aw, _ = collect_awesome_list("r_sec", "owner/repo", target_path="../../etc/passwd")
+            self.assertEqual(m_aw.status, ChannelStatus.UNAVAILABLE.value)
+            mock_gh.assert_not_called()
+        with patch("cli.collectors.registries.http_get_json") as mock_reg:
+            m_sc, _ = collect_scorecard("r_sec", "owner/repo?x=1")
+            self.assertEqual(m_sc.status, ChannelStatus.UNAVAILABLE.value)
+            mock_reg.assert_not_called()
+
+        # 2. HTTP collector rejects oversized responses and HTTPS->HTTP downgrade / ftp redirects
+        oversized = _FakeHTTPResponse("x" * (MAX_HTTP_RESPONSE_BYTES + 16), 200, "application/json")
+        with patch("cli.collectors.base._OPENER.open", return_value=oversized):
+            data, st, _, note = http_get_json("https://example.com/huge")
+            self.assertIsNone(data)
+            self.assertEqual(st, ChannelStatus.UNAVAILABLE)
+            self.assertIn("max size", note)
+
+        rh = _NoCrossHostAuthRedirectHandler()
+        req = urllib.request.Request("https://api.github.com/repos/a/b", headers={"Authorization": "Bearer secret", "Cookie": "sid=1"})
+        with self.assertRaises(_UnsafeCollectorRedirectError):
+            rh.redirect_request(req, None, 302, "Found", {}, "http://api.github.com/repos/a/b")
+        with self.assertRaises(_UnsafeCollectorRedirectError):
+            rh.redirect_request(req, None, 302, "Found", {}, "ftp://files.example.com/x")
+        cross = rh.redirect_request(req, None, 307, "Temp", {}, "https://other.example.com/x")
+        self.assertIsNotNone(cross)
+        self.assertFalse(cross.has_header("Authorization"))
+        self.assertFalse(cross.has_header("Cookie"))
+
+        # 3. git grep fallback respects include_history=False (excludes tracked .scout/)
+        if _shutil.which("git"):
+            git_repo = Path(self.tmp.name) / "git_only_repo"
+            git_repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=git_repo, check=True)
+            (git_repo / ".scout").mkdir()
+            (git_repo / ".scout" / "old.md").write_text("tantivy secret history\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+            real_git = _shutil.which("git")
+            with patch("cli.collectors.local_repo.shutil.which", side_effect=lambda x: None if x == "rg" else real_git):
+                m_no_hist, items_no_hist = collect_local_repo("tantivy", repo_path=str(git_repo), include_history=False)
+                self.assertEqual(m_no_hist.status, ChannelStatus.CONFIRMED_ZERO.value)
+                self.assertEqual(items_no_hist, [])
+                m_with_hist, items_with_hist = collect_local_repo("tantivy", repo_path=str(git_repo), include_history=True)
+                self.assertEqual(m_with_hist.status, ChannelStatus.FOUND.value)
+                self.assertEqual(len(items_with_hist), 1)
+
+        # 4. Unsupported ecosystem in deps returns disabled instead of silently querying npm
+        self.assertEqual(parse_package_spec("maven:org.foo:bar@1.0"), ("maven", "org.foo:bar", "1.0"))
+        with patch("cli.collectors.registries.http_get_json") as mock_dep:
+            m_unsup, _ = collect_deps_and_osv("r_dep", "maven", "org.foo:bar", version="1.0")
+            self.assertEqual(m_unsup.status, ChannelStatus.DISABLED.value)
+            mock_dep.assert_not_called()
+
+        # 5. Multi-repo gh-pitfalls never hides unauthorized under confirmed-zero
+        def fake_pit(url, *_a, **_kw):
+            if "a%2Fr1" in url:
+                return ({"total_count": 0, "items": []}, ChannelStatus.FOUND, 200, "")
+            return (None, ChannelStatus.UNAUTHORIZED, 401, "HTTP 401")
+
+        with patch("cli.collectors.github.http_get_json", side_effect=fake_pit):
+            m_mix, _ = collect_github_pitfalls("r_mix", ["a/r1", "b/r2"])
+            self.assertEqual(m_mix.status, ChannelStatus.UNAUTHORIZED.value)
 
 
 if __name__ == "__main__":

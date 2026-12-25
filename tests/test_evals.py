@@ -26,7 +26,7 @@ class EvalTests(unittest.TestCase):
             '''import json,sys
 r=json.load(sys.stdin)
 assert sum(m["role"]=="assistant" for m in r["messages"])==r["turn"]-1
-skill=any("wish-scout v1.0" in m["content"] for m in r["messages"])
+skill=any("wish-scout v1." in m["content"] for m in r["messages"])
 assert skill == (r["mode"]=="skill")
 print(json.dumps({"assistant":"MOCK turn " + str(r["turn"]),"provider":"mock-not-agent"}))
 '''

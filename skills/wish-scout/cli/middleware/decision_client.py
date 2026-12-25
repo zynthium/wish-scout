@@ -26,6 +26,7 @@ TYPESAFE_CHUNK_SIZE = 5
 TYPESAFE_MAX_WORKERS = 4
 TYPESAFE_LONG_CONTEXT_BYTES = 30000
 LLM_CHUNK_SIZE = 15
+MAX_SIDECAR_RESPONSE_BYTES = 5 * 1024 * 1024
 
 TASK_SYSTEM_PROMPTS = {
     "ping": 'Reply strictly with JSON: {"ok": true}',
@@ -214,6 +215,10 @@ class DecisionModelClient:
             return False
         if not self.config.api_base or self.config.protocol not in VALID_PROTOCOLS:
             return False
+        if self.config.protocol == "typesafe":
+            host = urllib.parse.urlsplit(self.config.api_base).hostname or ""
+            if not self.config.api_key and not is_loopback_host(host):
+                return False
         if self.config.protocol in ("openai", "anthropic") and not self.config.model:
             return False
         return True
@@ -237,7 +242,10 @@ class DecisionModelClient:
         data = json.dumps(body_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(safe_url, data=data, headers=headers, method="POST")
         with _SAFE_OPENER.open(req, timeout=self.config.timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read(MAX_SIDECAR_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_SIDECAR_RESPONSE_BYTES:
+                raise ValueError(f"Sidecar response exceeded max size ({MAX_SIDECAR_RESPONSE_BYTES} bytes)")
+            raw = raw_bytes.decode("utf-8", errors="replace")
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise ValueError("Response root must be a JSON object")

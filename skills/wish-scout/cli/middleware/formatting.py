@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any
 
+from cli.middleware.safety_screen import neutralize_untrusted_tags
 from cli.schemas import CuratedEvidence, CuratedItem
 
 
@@ -122,7 +123,8 @@ def _compact_item_line(item: CuratedItem, phase: str) -> str:
     meta_str = " · ".join(t for t in tags if t)
     url_part = f" | {item.source_url}" if item.source_url else ""
     tier_part = f" [{item.evidence_tier}]" if is_deep_bucket else ""
-    return f"- {item.evidence_id} | {item.title}{tier_part} | {meta_str} | {raw_exc}{url_part}"
+    line = f"- {item.evidence_id} | {item.title}{tier_part} | {meta_str} | {raw_exc}{url_part}"
+    return neutralize_untrusted_tags(line) if item.channel not in ("local_repo", "private_kb") else line
 
 
 def format_channel_states_lines(channel_summary: list[dict[str, Any]], fold_disabled: bool = False) -> list[str]:
@@ -142,6 +144,14 @@ def format_channel_states_lines(channel_summary: list[dict[str, Any]], fold_disa
             ret = ch.get("returned", ch.get("returned_count", 0))
             tot = ch.get("total_fetched", ret)
             by_state["found"].append(f"{name}({ret}/{tot})")
+            note_str = str(ch.get("note") or "")
+            if note_str:
+                for seg in (s.strip() for s in note_str.split(";") if s.strip()):
+                    seg_low = seg.lower()
+                    if ":unavailable" in seg_low or "incomplete_results" in seg_low or "partial topic query warnings" in seg_low:
+                        by_state["unavailable"].append(f"{name}[{seg[:55]}]")
+                    elif ":unauthorized" in seg_low:
+                        by_state["unauthorized"].append(f"{name}[{seg[:55]}]")
         elif st == "unavailable":
             note = str(ch.get("note") or "")[:50]
             by_state["unavailable"].append(f"{name}({note})" if note else name)
@@ -376,7 +386,8 @@ def format_verify_compact(verified: dict[str, Any], channel_summary: list[dict[s
     for v in vers:
         cid = v.get("claim_id")
         if cid in downgraded:
-            lines.append(f"  DOWNGRADED {cid} [{v.get('label')} tier={v.get('evidence_tier') or '-'}]: {v.get('note') or 'gray zone'}")
+            tier_val = v.get("evidence_tier_actual") or v.get("evidence_tier") or "-"
+            lines.append(f"  DOWNGRADED {cid} [{v.get('label')} tier={tier_val}]: {v.get('note') or 'gray zone'}")
     lines.extend(format_channel_states_lines(channel_summary, fold_disabled=False))
     return "\n".join(lines)
 

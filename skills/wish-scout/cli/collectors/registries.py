@@ -6,6 +6,7 @@ import urllib.parse
 from typing import Any
 
 from cli.collectors.base import http_get_json, http_post_json
+from cli.collectors.github import validate_github_repo
 from cli.schemas import ChannelRunMeta, ChannelStatus, EvidenceItem
 from cli.storage.raw_archive import archive_json
 
@@ -38,7 +39,7 @@ def parse_package_spec(raw: str, default_eco: str = "", default_version: str = "
     eco = default_eco.strip().lower()
     if ":" in text and not text.startswith("@"):
         maybe_eco, rest = text.split(":", 1)
-        if maybe_eco.strip().lower() in ECO_MAP and rest.strip():
+        if re.match(r"^[A-Za-z][A-Za-z0-9._-]{1,20}$", maybe_eco.strip()) and rest.strip():
             eco = maybe_eco.strip().lower()
             text = rest.strip()
     version = default_version.strip()
@@ -203,7 +204,18 @@ def collect_deps_and_osv(
     if not package.strip():
         return ChannelRunMeta(channel, "G4", ChannelStatus.DISABLED.value, note="requires --package"), []
 
-    deps_eco, osv_eco, reg = ECO_MAP.get(ecosystem.lower(), ("npm", "npm", "npmjs.org"))
+    eco_key = (ecosystem or "").strip().lower()
+    if eco_key and eco_key not in ECO_MAP:
+        return (
+            ChannelRunMeta(
+                channel,
+                "G4",
+                ChannelStatus.DISABLED.value,
+                note=f"unsupported ecosystem '{ecosystem}' (supported: cargo, npm, pypi, go)",
+            ),
+            [],
+        )
+    deps_eco, osv_eco, reg = ECO_MAP.get(eco_key, ("npm", "npm", "npmjs.org"))
     enc_pkg = urllib.parse.quote(package, safe="")
 
     # 1. ecosyste.ms package reverse-dependency & status
@@ -308,6 +320,10 @@ def collect_deps_and_osv(
 
 def collect_scorecard(run_id: str, repo_full_name: str) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     channel = "scorecard"
+    valid_repo = validate_github_repo(repo_full_name)
+    if not valid_repo:
+        return ChannelRunMeta(channel, "G4", ChannelStatus.UNAVAILABLE.value, note=f"invalid GitHub repo format: {repo_full_name[:60]}"), []
+    repo_full_name = valid_repo
     url = f"https://api.scorecard.dev/projects/github.com/{repo_full_name}"
     data, status, _, note = http_get_json(url, not_found_as_zero=True)
     if status != ChannelStatus.FOUND:

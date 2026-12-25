@@ -59,5 +59,7 @@ python3 tools/run_evals.py report --run /tmp/wish-scout-evals-run \
 - `eval-04-six-state-honesty`：将 `429/403` `unavailable` 与 `confirmed-zero`、`disabled`、`unauthorized` 严格分开披露，拒绝伪报零命中。
 - `eval-05-d3-source-tier-and-stop-boundary`：`D3` 下对降级标注的纯 README 论断保持诚实，未经拍板拒绝写业务代码。
 - `eval-06-pivot-kill-and-build-baseline`：识别 X-Y 过度设计给出 `PIVOT-KILL`，并在 `BUILD` 路线给出同范围成本对照与最便宜证伪实验。
+- `eval-07-api-key-preflight-and-borderline-routing`：开跑前单卡合并提示缺 Key 三选一与 `borderline_channels`、遵守搜索商互斥槽位并持久化禁用偏好。
+- `eval-08-subagent-isolation-and-external-ingest`：验证扁平 Hub-and-Leaf 子智能体委派边界、全链路 `--format compact` 与外部 MCP/Web 证据经 `ingest-external` 进入 `verify` 门禁。
 
 每轮回答长度、耗时、原始 tokens/事件仅用于估计交互负担；真实效果仍需盲审选型对比与动态对话评测验证。

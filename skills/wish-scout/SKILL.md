@@ -12,7 +12,7 @@ compatibility: >-
   MCP/API-key recipe channels.
 ---
 
-# wish-scout v1.0 — 编码前多渠道侦察雷达
+# wish-scout v1.1 — 编码前多渠道侦察雷达
 
 在写业务代码、Spec 或拆 Ticket 前执行本流程，以**先宽后深**的并发采集、前置降噪与五路决策卡避免重复造轮子；不抢占 `grill-me` / `superpowers` / `gstack` 的访谈或完整架构流程。
 

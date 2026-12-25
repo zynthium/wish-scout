@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform installer for wish-scout v1.0 (macOS & Linux)
+# Cross-platform installer for wish-scout v1.1 (macOS & Linux)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_SRC="${SCRIPT_DIR}/skills/wish-scout"
@@ -14,7 +14,7 @@ UNINSTALL=0
 
 usage() {
   cat <<'EOF'
-wish-scout v1.0 installer
+wish-scout v1.1 installer
 
 Usage:
   ./install.sh [options]
@@ -119,6 +119,9 @@ fi
 
 for dir in "${TARGETS[@]}"; do
   dest="${dir}/${SKILL_NAME}"
+  if [[ -e "$dest" && ! -L "$dest" ]]; then
+    die "Target path exists and is not a symlink: ${dest} (move or remove it manually before reinstalling)"
+  fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[dry-run] mkdir -p ${dir}"
     log "[dry-run] ln -sfn ${SKILL_SRC} ${dest}"

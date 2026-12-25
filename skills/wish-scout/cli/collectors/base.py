@@ -9,25 +9,49 @@ from typing import Any
 
 from cli.schemas import ChannelStatus
 
-DEFAULT_USER_AGENT = "wish-scout/1.0 (+https://github.com/zynthium/wish-scout)"
+DEFAULT_USER_AGENT = "wish-scout/1.1 (+https://github.com/zynthium/wish-scout)"
+MAX_HTTP_RESPONSE_BYTES = 10 * 1024 * 1024
+
+
+class _UnsafeCollectorRedirectError(RuntimeError):
+    """Raised when a collector redirect downgrades HTTPS or targets a non-HTTP(S) scheme."""
+
+
+def _origin(parts: urllib.parse.SplitResult) -> tuple[str, str, int | None]:
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else None
+    return scheme, host, port
 
 
 class _NoCrossHostAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strip Authorization headers if an HTTP redirect changes host or scheme."""
+    """Strip auth/cookie headers cross-origin and refuse HTTPS->HTTP downgrade or non-HTTP(S) redirects."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
-        old_parsed = urllib.parse.urlparse(req.full_url)
-        new_parsed = urllib.parse.urlparse(new_req.full_url)
-        if (old_parsed.scheme, old_parsed.netloc.lower()) != (
-            new_parsed.scheme,
-            new_parsed.netloc.lower(),
-        ):
+        old_parsed = urllib.parse.urlsplit(req.full_url)
+        new_parsed = urllib.parse.urlsplit(new_req.full_url)
+        old_scheme = (old_parsed.scheme or "").lower()
+        new_scheme = (new_parsed.scheme or "").lower()
+        if new_scheme not in ("http", "https"):
+            raise _UnsafeCollectorRedirectError(f"Refusing redirect to non-HTTP(S) scheme: {new_scheme}")
+        if old_scheme == "https" and new_scheme != "https":
+            raise _UnsafeCollectorRedirectError("Refusing HTTPS->HTTP downgrade redirect")
+        if _origin(old_parsed) != _origin(new_parsed):
             new_req.remove_header("Authorization")
+            new_req.remove_header("Cookie")
             new_req.remove_header("X-api-key")
         return new_req
+
+    def http_error_308(self, req, fp, code, msg, headers):
+        return self.http_error_301(req, fp, code, msg, headers)
 
 
 _OPENER = urllib.request.build_opener(_NoCrossHostAuthRedirectHandler())
@@ -103,7 +127,10 @@ def _do_http_request(
         with _OPENER.open(req, timeout=timeout) as resp:
             status_code = getattr(resp, "status", None) or resp.getcode()
             ctype = resp.headers.get("Content-Type", "") if resp.headers else ""
-            raw_text = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > MAX_HTTP_RESPONSE_BYTES:
+                return None, ChannelStatus.UNAVAILABLE, status_code, f"Response exceeded max size ({MAX_HTTP_RESPONSE_BYTES} bytes)"
+            raw_text = raw_bytes.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
         reason = exc.reason

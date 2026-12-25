@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Agent Skills Spec](https://img.shields.io/badge/Agent%20Skills-SKILL.md-green.svg)](skills/wish-scout/SKILL.md)
-[![Version](https://img.shields.io/badge/version-v1.0.0-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.1.0-orange.svg)](CHANGELOG.md)
 
 English | [简体中文](README_zh.md)
 

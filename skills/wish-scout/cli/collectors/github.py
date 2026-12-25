@@ -86,6 +86,23 @@ def _gh_headers(url: str) -> dict[str, str]:
     )
 
 
+_GH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def validate_github_repo(repo: str) -> str | None:
+    """Validate strictly 'owner/repo' without path traversal, query params, or extra segments."""
+    cleaned = (repo or "").strip()
+    parts = cleaned.split("/")
+    if len(parts) != 2:
+        return None
+    owner, name = parts
+    if not owner or not name or owner in (".", "..") or name in (".", ".."):
+        return None
+    if not (_GH_SEGMENT_RE.match(owner) and _GH_SEGMENT_RE.match(name)):
+        return None
+    return f"{owner}/{name}"
+
+
 def _slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_")
 
@@ -224,7 +241,11 @@ def collect_github_topics(
 
     if seed_repos:
         failed_seeds: list[str] = []
-        for seed in seed_repos[:2]:
+        for raw_seed in seed_repos[:2]:
+            seed = validate_github_repo(raw_seed)
+            if not seed:
+                failed_seeds.append(f"{raw_seed[:40]}:invalid repo format")
+                continue
             excluded_seeds.add(seed.lower())
             seed_url = f"https://api.github.com/repos/{seed}"
             meta, st, _, note = http_get_json(seed_url, headers=_gh_headers(seed_url))
@@ -355,6 +376,10 @@ def _fetch_single_repo_pitfalls(
     per_page: int,
     excerpt_limit: int,
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
+    valid_repo = validate_github_repo(repo_full_name)
+    if not valid_repo:
+        return ChannelRunMeta("gh-pitfalls", "G4", ChannelStatus.UNAVAILABLE.value, note=f"invalid GitHub repo format: {repo_full_name[:60]}"), []
+    repo_full_name = valid_repo
     state_q = f"state:{state} " if state in ("open", "closed") else ""
     q = f"repo:{repo_full_name} is:issue {state_q}({keywords})"
     url = f"https://api.github.com/search/issues?q={urllib.parse.quote(q)}&sort=comments&order=desc&per_page={per_page}"
@@ -438,7 +463,11 @@ def collect_github_pitfalls(
             }
             for fut in as_completed(futs):
                 idx = futs[fut]
-                by_idx[idx] = fut.result()
+                repo = repo_list[idx]
+                try:
+                    by_idx[idx] = fut.result()
+                except Exception as exc:
+                    by_idx[idx] = (ChannelRunMeta("gh-pitfalls", "G4", ChannelStatus.UNAVAILABLE.value, note=f"{repo}: {str(exc)[:140]}"), [])
         for idx, repo in enumerate(repo_list):
             m, its = by_idx[idx]
             metas.append(m)
@@ -448,16 +477,18 @@ def collect_github_pitfalls(
     total_fetched = sum(m.total_fetched for m in metas)
     if all_items:
         agg_status = ChannelStatus.FOUND.value
-    elif any(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas) and not any(
-        m.status == ChannelStatus.UNAVAILABLE.value for m in metas
-    ):
+    elif all(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas):
         agg_status = ChannelStatus.CONFIRMED_ZERO.value
-    elif any(m.status == ChannelStatus.NONE_FOUND.value for m in metas):
-        agg_status = ChannelStatus.NONE_FOUND.value
     elif any(m.status == ChannelStatus.UNAUTHORIZED.value for m in metas):
         agg_status = ChannelStatus.UNAUTHORIZED.value
-    else:
+    elif any(m.status == ChannelStatus.UNAVAILABLE.value for m in metas):
         agg_status = ChannelStatus.UNAVAILABLE.value
+    elif any(m.status == ChannelStatus.NONE_FOUND.value for m in metas):
+        agg_status = ChannelStatus.NONE_FOUND.value
+    elif any(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas):
+        agg_status = ChannelStatus.CONFIRMED_ZERO.value
+    else:
+        agg_status = ChannelStatus.DISABLED.value
 
     return (
         ChannelRunMeta(
@@ -514,6 +545,10 @@ def collect_github_inspect(
 ) -> tuple[ChannelRunMeta, list[EvidenceItem]]:
     """G4 4D Project Health Inspection (Maintenance / Adoption / Community Bus Factor / Docs + Manifest)."""
     channel = "gh-inspect"
+    valid_repo = validate_github_repo(repo_full_name)
+    if not valid_repo:
+        return ChannelRunMeta(channel, "G4", ChannelStatus.UNAVAILABLE.value, note=f"invalid GitHub repo format: {repo_full_name[:60]}"), []
+    repo_full_name = valid_repo
     repo_url = f"https://api.github.com/repos/{repo_full_name}"
     repo_data, status, _, note = http_get_json(repo_url, headers=_gh_headers(repo_url))
     if status != ChannelStatus.FOUND or not isinstance(repo_data, dict):
@@ -773,11 +808,18 @@ def collect_awesome_list(
     channel = "awesome-list"
     if not repo.strip() or "/" not in repo:
         return ChannelRunMeta(channel, "G1", ChannelStatus.DISABLED.value, note="requires awesome repo <owner/repo>"), []
+    valid_repo = validate_github_repo(repo)
+    if not valid_repo:
+        return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, note=f"invalid GitHub repo format: {repo[:60]}"), []
+    repo = valid_repo
 
     if target_path == "auto":
         endpoint = f"https://api.github.com/repos/{repo}/readme"
     else:
-        endpoint = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(target_path)}"
+        clean_path = target_path.strip().lstrip("/")
+        if not clean_path or ".." in clean_path.split("/"):
+            return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, note=f"invalid target_path: {target_path[:60]}"), []
+        endpoint = f"https://api.github.com/repos/{repo}/contents/{urllib.parse.quote(clean_path, safe='/')}"
 
     cache_key = f"awesome_{_slug(repo)}_{_slug(target_path)}"
     payload = None if refresh else load_cached_json(cache_key, max_age_seconds=86400)
@@ -870,6 +912,10 @@ def collect_awesome_diff(
     channel = "awesome-diff"
     if not repo.strip() or "/" not in repo:
         return ChannelRunMeta(channel, "G1", ChannelStatus.DISABLED.value, note="requires awesome repo <owner/repo>"), []
+    valid_repo = validate_github_repo(repo)
+    if not valid_repo:
+        return ChannelRunMeta(channel, "G1", ChannelStatus.UNAVAILABLE.value, note=f"invalid GitHub repo format: {repo[:60]}"), []
+    repo = valid_repo
 
     since_date = (dt.date.today() - dt.timedelta(days=max(1, months) * 30)).isoformat() + "T00:00:00Z"
     path_q = f"&path={urllib.parse.quote(target_path)}" if target_path else ""

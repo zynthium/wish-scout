@@ -1,5 +1,5 @@
-# wish-scout v1.0 Orthogonal Channel Groups (G0-G5), Phases, Signals & Depth Profiles
-version: "1.0.0"
+# wish-scout v1.1 Orthogonal Channel Groups (G0-G5), Phases, Signals & Depth Profiles
+version: "1.1.0"
 
 defaults:
   depth: "D2"

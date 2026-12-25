@@ -4,6 +4,8 @@ All notable changes to `wish-scout` are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-25
+
 ### Added
 - **Dynamic Planning, Credential Preflight & Channel Preferences (`plan`, `preflight`, `channel-prefs`)**: multi-label `--signals` routing, `--phase discover|verify` separation, `Core` / `Borderline` hesitation-zone planning, masked Tier A/B/C credential checks with `web_search` and `page_reader` mutual-exclusion suppression, and `0600` persisted opt-outs (`~/.config/wish-scout/preferences.json`).
 - **Independent AI Channels & Restored Zero-Key Collectors**: split `hf` into `hf-models`, `hf-datasets`, `hf-spaces`, `hf-papers` (switched keyword search to `huggingface.co/api/papers/search`, keeping `daily_papers` for `YYYY-MM-DD`) and `modelscope` into `modelscope-models`, `modelscope-datasets`, `modelscope-mcp`; restored `clawhub` (`G3`) and `awesome-diff` (`G1`).
@@ -20,6 +22,11 @@ All notable changes to `wish-scout` are documented in this file.
 - Moved `lobsters` to `G2` with query filtering; moved `context7` evidence into a dedicated `docs` bucket; moved preprint tier for `arxiv` / `hf-papers` to `community_report` (`peer_reviewed: false`); added multi-package `--packages`, `--eol-products`, `--topics`, `--crates-sort`, `--hn-sort`, `--pitfall-state`, `--pitfall-targets`, `--include-history`, and multi-dir `SCOUT_PRIVATE_KB_DIRS`.
 - Targeted `hn-pitfalls` per shortlisted candidate with automatic pitfall boolean hints and quote stripping; fixed `stop_router` fallback so generic `hn-pitfalls` alone no longer suppresses `DIG_DEEPER` for GitHub repos.
 - Fixed unauthenticated remote `typesafe` status reporting `configured: true`, prevented external-injection regexes from dropping trusted `local_repo` / `private_kb` snippets, added random suffixes to `run_id` and namespace deduplication in cross-batch merge, validated `draft.json` `verdict` enum and `hard_constraint_matrix` references in `verify`, fixed relative paths in `references/sidecar-protocol.md`, fixed `examples/decision-card.example.md` references, and synced `references/channel-routing.yaml` with automated drift checking.
+- **Production Hardening (Security, Verification Gates & Six-State Reliability)**:
+  - Neutralized embedded `</?untrusted_external_data>` tags across `safety_screen.py`, `bucket_rerank.py`, `formatting.py`, and `inspect`, and extended prompt-injection screening to `title` and string `metrics` (not just `content_excerpt`).
+  - Validated strict `owner/repo` format (and awesome `target_path`) before interpolating into GitHub / Scorecard API URLs, capped HTTP response reads (`10 MB` collectors / `5 MB` sidecar), and blocked HTTPS→HTTP downgrade and non-HTTP(S) redirects in `collectors/base.py`.
+  - Scoped default temp raw archives and fallback cache to per-UID directories (`wish-scout-<uid>`) with `0700`/`0600` permissions, symlink refusal, and atomic `mkstemp` + `os.replace` writes.
+  - Hardened `verify` to block `PASS`/`FAIL`/`PARTIAL` hard constraints lacking `evidence_id` and empty `claims` on `D2`/`D3`, fixed `format_verify_compact()` reading `evidence_tier_actual`, aligned `DecisionModelClient.enabled` with remote `typesafe` API-key readiness, fixed `history-scout` consent handling in `build_preflight_report()`, fixed `git grep` fallback to honor `include_history=False` and exclude build/lock files, preserved partial failures (`unauthorized`/`unavailable`) in multi-target channel aggregation and compact status lines, rejected unsupported ecosystems in `deps` instead of silently falling back to `npm`, added structured error handling to `replay`, and guarded `install.sh` against nesting symlinks inside existing non-symlink directories.
 
 ## [1.0.0] - 2026-12-10
 

@@ -204,8 +204,8 @@ class DecisionCardDraft:
             if req_key not in data or data[req_key] is None:
                 raise ValueError(f"Missing required draft.json field: '{req_key}'")
         for non_empty_key in ("run_id", "verdict"):
-            if not isinstance(data[req_key := non_empty_key], str) or not data[req_key].strip():
-                raise ValueError(f"Required draft.json field '{req_key}' must be a non-empty string")
+            if not isinstance(data[non_empty_key], str) or not data[non_empty_key].strip():
+                raise ValueError(f"Required draft.json field '{non_empty_key}' must be a non-empty string")
         verdict_norm = data["verdict"].strip().upper()
         if verdict_norm not in VALID_VERDICTS:
             raise ValueError(

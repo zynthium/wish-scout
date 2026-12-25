@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""wish-scout v1.0 CLI entrypoint (G0-G5 channels, signal/phase routing, preflight, L0/L1 denoising & sidecar)."""
+"""wish-scout v1.1 CLI entrypoint (G0-G5 channels, signal/phase routing, preflight, L0/L1 denoising & sidecar)."""
 from __future__ import annotations
 
 import argparse
@@ -68,7 +68,7 @@ from cli.middleware.formatting import (
     format_verify_compact,
 )
 from cli.middleware.pipeline import run_curation_pipeline
-from cli.middleware.safety_screen import screen_items
+from cli.middleware.safety_screen import neutralize_untrusted_tags, screen_items
 from cli.middleware.text_utils import clean_excerpt
 from cli.routing import (
     DEPTH_EXCERPT_LIMITS,
@@ -238,16 +238,18 @@ def _run_multi_target_channel(
 
     if all_items:
         agg_status = ChannelStatus.FOUND.value
-    elif any(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas) and not any(
-        m.status == ChannelStatus.UNAVAILABLE.value for m in metas
-    ):
+    elif all(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas):
         agg_status = ChannelStatus.CONFIRMED_ZERO.value
-    elif any(m.status == ChannelStatus.NONE_FOUND.value for m in metas):
-        agg_status = ChannelStatus.NONE_FOUND.value
     elif any(m.status == ChannelStatus.UNAUTHORIZED.value for m in metas):
         agg_status = ChannelStatus.UNAUTHORIZED.value
-    else:
+    elif any(m.status == ChannelStatus.UNAVAILABLE.value for m in metas):
         agg_status = ChannelStatus.UNAVAILABLE.value
+    elif any(m.status == ChannelStatus.NONE_FOUND.value for m in metas):
+        agg_status = ChannelStatus.NONE_FOUND.value
+    elif any(m.status == ChannelStatus.CONFIRMED_ZERO.value for m in metas):
+        agg_status = ChannelStatus.CONFIRMED_ZERO.value
+    else:
+        agg_status = ChannelStatus.DISABLED.value
 
     return (
         ChannelRunMeta(
@@ -626,15 +628,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             continue
         is_ext = it.channel not in ("local_repo", "private_kb")
         excerpt = it.content_excerpt[: args.max_chars] if args.max_chars > 0 else it.content_excerpt
-        if is_ext and excerpt and not excerpt.startswith("<untrusted_external_data>"):
-            excerpt = f"<untrusted_external_data>{excerpt}</untrusted_external_data>"
+        if is_ext and excerpt:
+            excerpt = f"<untrusted_external_data>{neutralize_untrusted_tags(excerpt)}</untrusted_external_data>"
         found.append(
             {
                 "evidence_id": it.evidence_id,
                 "channel": it.channel,
                 "bucket": it.bucket,
-                "title": it.title,
-                "source_url": it.source_url,
+                "title": neutralize_untrusted_tags(it.title) if is_ext else it.title,
+                "source_url": neutralize_untrusted_tags(it.source_url) if is_ext else it.source_url,
                 "version_or_commit": it.version_or_commit,
                 "evidence_tier": it.evidence_tier,
                 "metrics": it.metrics,
@@ -740,7 +742,11 @@ def cmd_ingest_external(args: argparse.Namespace) -> int:
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    batch = CollectBatch.from_dict(json.loads(Path(args.batch).read_text(encoding="utf-8")))
+    try:
+        batch = CollectBatch.from_dict(json.loads(Path(args.batch).read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
     if args.depth:
         batch.query_spec.depth = args.depth
     client = DecisionModelClient(disabled=args.no_sidecar)
@@ -980,6 +986,11 @@ def cmd_sidecar_configure(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(json.dumps({"error": f"Failed to read --api-key-file: {exc}"}, ensure_ascii=False), file=sys.stderr)
             return 1
+    elif args.api_key:
+        print(
+            "WARNING: Passing --api-key on the command line may expose secrets in shell history or process listings; prefer --api-key-stdin, --api-key-file, or environment variables.",
+            file=sys.stderr,
+        )
 
     try:
         saved_path = save_sidecar_config(
@@ -1028,7 +1039,7 @@ def _add_plan_args(p: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="scout", description="wish-scout v1.0 CLI")
+    parser = argparse.ArgumentParser(prog="scout", description="wish-scout v1.1 CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_col = sub.add_parser("collect", help="Run concurrent multi-channel collection + denoising middleware")
